@@ -18,7 +18,7 @@ from urllib.parse import urlsplit
 
 import send_email_report as original
 from output_paths import report_output_path
-from news_tagging import FIELD_MAP, METADATA_COLUMN, filter_tagged_news, has_metadata_column
+from news_tagging import FIELD_MAP, METADATA_COLUMN, filter_tagged_news, has_metadata_column, report_category_labels
 
 
 # Regions describe the source, rather than the location of an event it covers.
@@ -147,20 +147,8 @@ def report_title(args, language: str = "zh") -> str:
 
 
 def summary_points(summary: str) -> List[str]:
-    """Conservative fallback: retain existing paragraphs and explicit list items."""
-    points = []
-    for line in summary.splitlines():
-        line = line.strip()
-        if not line:
-            continue
-        bullet = re.match(r"^(?:[-*]\s+|[•●]\s*)", line)
-        if bullet:
-            point = line[bullet.end():].strip()
-            if point:
-                points.append(point)
-            continue
-        points.append(line)
-    return points
+    """Use the same stored company/item boundaries as the original daily."""
+    return original.format_summary_as_points(summary)
 
 
 def summary_fields(language):
@@ -248,9 +236,7 @@ def build_report_markdown(rows: List[Dict[str, Any]], args, language: str = "zh"
             index += 1
             title = (row.get("标题(英文)") if english else row.get("标题(中文)")) or row.get("标题(中文)") or row.get("标题(英文)") or ("Untitled News" if english else "未命名新闻")
             source = original._extract_source_label(str(row.get("网站") or ""), str(row.get("链接") or ""))
-            tags = str(row.get("标签") or "")
-            if english:
-                tags = original._translate_tags_to_english(tags)
+            tags = " | ".join(report_category_labels(row, language))
             info = [f"**{'Source' if english else '来源'}**: {source}", f"**{'Date' if english else '日期'}**: {row.get('发布日期', '')}"]
             if tags:
                 info.append(f"**{'Category' if english else '分类'}**: {tags}")
@@ -287,10 +273,8 @@ def render_news_item(index, row, language):
         summary_html = "<p style='color:#8292a5;font-size:14px'>" + ("No summary available." if english else "暂无摘要。") + "</p>"
     if summary_status in {"incomplete", "unavailable"}:
         summary_html += "<p style='margin:8px 0 0;color:#8292a5;font-size:12px'>" + ("Summary information is incomplete; please consult the source." if english else "摘要资料不完整，请结合原文阅读。") + "</p>"
-    tags = str(row.get("标签") or "")
-    if english:
-        tags = original._translate_tags_to_english(tags)
-    tag_html = "".join(f"<span style='display:inline-block;margin:0 6px 5px 0;padding:3px 8px;background:#eef5fb;color:#456986;font-size:11px;line-height:1.5'>{html.escape(tag.strip())}</span>" for tag in re.split(r"[|,，;；]", tags) if tag.strip())
+    tags = report_category_labels(row, language)
+    tag_html = "".join(f"<span style='display:inline-block;margin:0 6px 5px 0;padding:3px 8px;background:#eef5fb;color:#456986;font-size:11px;line-height:1.5'>{html.escape(tag)}</span>" for tag in tags)
     source_link = f"<a href='{safe_url}' target='_blank' rel='noopener noreferrer' style='color:#1d5f9f;text-decoration:none;font-weight:700'>{html.escape(source)} ↗</a>" if safe_url else html.escape(source)
     return (
         "<table class='news-card' role='presentation' width='100%' cellspacing='0' cellpadding='0' style='width:100%;border-collapse:collapse;border-bottom:1px solid #d8e3ee'>"

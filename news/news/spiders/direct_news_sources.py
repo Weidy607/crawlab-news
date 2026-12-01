@@ -372,13 +372,16 @@ class DirectNewsMixin:
             text,
         ) or re.fullmatch(
             r"(?P<year>\d{4})年(?P<month>\d{1,2})月(?P<day>\d{1,2})日"
-            r"(?P<time>(?:[T ]\d{1,2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:?\d{2})?)?)",
+            r"(?P<time>(?:[T ]?\d{1,2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:?\d{2})?)?)",
             text,
         )
         if not match:
             return None
+        time_part = match["time"]
+        if time_part and time_part[0].isdigit():
+            time_part = " " + time_part
         normalized = (f"{int(match['year']):04d}-{int(match['month']):02d}-{int(match['day']):02d}"
-                      + match["time"])
+                      + time_part)
         try:
             parsed = datetime.fromisoformat(normalized.replace("Z", "+00:00"))
             return parsed.replace(tzinfo=parsed.tzinfo or self.default_timezone).astimezone(timezone.utc)
@@ -467,6 +470,14 @@ class RFIDWorldSpider(DirectNewsMixin, BaseSpider):
     article_pattern = r"rfidworld\.com\.cn/news/\d{4}_[0-9A-F]+\.html$"
     content_selectors = (".news-content", ".article-content", "#content", ".content")
 
+    def _extract_published_at(self, soup) -> Optional[datetime]:
+        published = super()._extract_published_at(soup)
+        if published or not soup:
+            return published
+        node = soup.select_one(".ct-bs .rq")
+        value = node.get_text(" ", strip=True) if node else ""
+        return self._parse_dt(re.sub(r"^日期\s*[：:]\s*", "", value))
+
 
 class BihaiNewsSpider(DirectNewsMixin, BaseSpider):
     name = "bihainews"
@@ -522,6 +533,7 @@ class SinaNewsSpider(DirectNewsMixin, BaseSpider):
     allowed_domains = ["sina.com.cn"]
     article_pattern = r"sina\.com\.cn/.*/20\d{2}-\d{2}-\d{2}/doc-[^/]+\.shtml$"
     content_selectors = ("#artibody", ".article-content", ".article", "article")
+    publication_selectors = ("#pub_date", ".date-source .date")
 
 
 class SinaFinanceSpider(DirectNewsMixin, BaseSpider):
@@ -531,6 +543,7 @@ class SinaFinanceSpider(DirectNewsMixin, BaseSpider):
     allowed_domains = ["finance.sina.com.cn"]
     article_pattern = r"finance\.sina\.com\.cn/.*/20\d{2}-\d{2}-\d{2}/doc-[^/]+\.shtml$"
     content_selectors = ("#artibody", ".article-content", ".article", "article")
+    publication_selectors = ("#pub_date", ".date-source .date")
 
 
 class TravelDailySpider(DirectNewsMixin, BaseSpider):

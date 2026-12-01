@@ -20,6 +20,7 @@ class NewsTaggingTests(unittest.TestCase):
 
     def decision(self, **overrides):
         return {"id": 0, "industry": "SOFTWARE_SAAS", "topic": "CAPITAL", "confidence": "high",
+                "news_category": "FUNDING", "sector": "ENTERPRISE_SOFTWARE",
                 "evidence": self.row()["完整内容"], "reason": "企业软件融资",
                 "tags": ["Enterprise Software", "Funding"], **overrides}
 
@@ -49,6 +50,67 @@ class NewsTaggingTests(unittest.TestCase):
         self.assertGreater(len(material), 20000)
         self.assertEqual("ok", metadata["status"])
 
+    def test_ai_category_is_persisted_and_reused_in_both_bilingual_reports(self):
+        row, metadata, _ = self.classify(
+            industry="AI", news_category="FUNDING", sector="AI_CHIPS",
+            tags=["AI", "Semiconductor", "Funding", "Industry Insight"])
+        self.assertEqual(tagging.TAXONOMY_VERSION, metadata["taxonomy_version"])
+        self.assertEqual("FUNDING", metadata["decision"]["news_category"])
+        with patch("azure_ai._call_azure_openai", side_effect=AssertionError("日报不能重新分类")):
+            kept, _ = tagging.filter_tagged_news([row])
+            for lang, labels in (("zh", ["融资动态", "AI芯片"]), ("en", ["Funding", "AI Chips"])):
+                self.assertEqual(labels, tagging.report_category_labels(kept[0], lang))
+                outputs = [report.build_report_markdown(kept, report.parse_args([]), lang),
+                           report.render_news_item(1, kept[0], lang),
+                           report.original.build_mna_digest_list_markdown(kept, "日报", lang),
+                           report.original.build_email_html(kept, "日报", lang)]
+                for output in outputs:
+                    for label in labels:
+                        self.assertIn(label, output)
+                    self.assertNotIn(tagging.INCLUDE_TAG, output)
+                    self.assertNotIn("Industry Insight", output)
+
+    def test_ai_news_and_investment_are_selected_but_other_tech_news_is_not(self):
+        for category, topic, included in (("AI_NEWS", "INDUSTRY_INSIGHT", True),
+                                          ("INVESTMENT_MA", "CAPITAL", True),
+                                          ("OTHER", "INDUSTRY_INSIGHT", False)):
+            with self.subTest(category=category):
+                row, metadata, _ = self.classify(news_category=category, topic=topic)
+                self.assertEqual("ok", metadata["status"])
+                self.assertEqual(included, metadata["decision"]["included"])
+                kept, _ = tagging.filter_tagged_news([row])
+                self.assertEqual(int(included), len(kept))
+
+    def test_missing_multiple_or_inconsistent_categories_are_pending(self):
+        for fields in ({"news_category": None}, {"news_category": ["FUNDING", "AI_NEWS"]},
+                       {"sector": None}, {"sector": ["AI", "AI_CHIPS"]},
+                       {"news_category": "AI_NEWS", "topic": "CAPITAL"},
+                       {"news_category": "OTHER", "topic": "CAPITAL"}):
+            with self.subTest(fields=fields):
+                _, metadata, _ = self.classify(**fields)
+                self.assertEqual("pending", metadata["status"])
+        row, metadata, _ = self.classify()
+        del metadata["decision"]["news_category"]
+        del metadata["decision"]["sector"]
+        row[tagging.METADATA_COLUMN] = metadata
+        with self.assertRaisesRegex(RuntimeError, "停止发送"):
+            tagging.filter_tagged_news([row])
+
+    def test_legacy_rows_remain_readable_and_are_candidates_for_category_backfill(self):
+        row, metadata, _ = self.classify()
+        del metadata["taxonomy_version"]
+        del metadata["decision"]["news_category"]
+        del metadata["decision"]["sector"]
+        row[tagging.METADATA_COLUMN] = json.dumps(metadata)
+        self.assertEqual([row], tagging.filter_tagged_news([row])[0])
+        self.assertEqual(["待补分类"], tagging.report_category_labels(row))
+        db_row = {field: row.get(label, "") for field, label in tagging.FIELD_MAP.items()}
+        db_row.update(id=10, **{tagging.METADATA_COLUMN: row[tagging.METADATA_COLUMN]})
+        connection = MagicMock()
+        connection.cursor.return_value.__enter__.return_value.fetchall.return_value = [db_row]
+        with patch.object(backfill, "has_metadata_column", return_value=True):
+            self.assertEqual([db_row], backfill.fetch_candidates(connection, "ai_news", backfill.parse_args([])))
+
     def test_generated_summary_cannot_be_used_as_source_evidence_when_body_exists(self):
         row = {**self.row(), "完整内容": "The retailer sells cosmetics through livestream marketing.",
                "AI摘要(英文)": "Acme sells enterprise software and raised $5 million."}
@@ -57,7 +119,7 @@ class NewsTaggingTests(unittest.TestCase):
 
     def test_old_ai_and_funding_tags_cannot_include_retail_marketing(self):
         row = {**self.row(), "标签": "AI,Funding", "完整内容": "消费品牌在直播中使用AI数字人做营销。"}
-        row, metadata, _ = self.classify(row, industry="NON_IT", topic="UNRELATED", evidence="消费品牌在直播中使用AI数字人做营销", tags=["E-commerce"])
+        row, metadata, _ = self.classify(row, industry="NON_IT", topic="UNRELATED", news_category="OTHER", sector="OTHER", evidence="消费品牌在直播中使用AI数字人做营销", tags=["E-commerce"])
         self.assertEqual(["E-commerce", tagging.EXCLUDE_TAG], tagging.tag_tokens(row["标签"]))
         self.assertFalse(metadata["decision"]["included"])
         self.assertEqual([], tagging.filter_tagged_news([row])[0])

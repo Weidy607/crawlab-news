@@ -14,7 +14,7 @@ try:
     from news.spiders.bvp import BvpSpider
     from news.spiders.thomabravo import ThomabravoSpider, _looks_like_article
     from news.spiders.crunchbase import CrunchbaseSpider, FEEDS
-    from news.spiders.direct_news_sources import DirectNewsMixin, GuandianSpider, LaoyaobaSpider, PANewsSpider
+    from news.spiders.direct_news_sources import DirectNewsMixin, GuandianSpider, LaoyaobaSpider, PANewsSpider, RFIDWorldSpider, SinaNewsSpider, SinaFinanceSpider
     from bs4 import BeautifulSoup
     from news.pipelines import TechCrunchMySQLPipeline
     RUNTIME_AVAILABLE = True
@@ -32,6 +32,34 @@ class SourceRepairsTest(unittest.TestCase):
 
     def response(self, url, body, meta=None):
         return HtmlResponse(url, body=body.encode(), encoding="utf-8", request=Request(url, meta=meta or {}))
+
+    def test_rfid_publication_field_filters_old_articles(self):
+        spider = RFIDWorldSpider()
+        spider.cutoff = self.cutoff
+        html = ('<div class="content"><h1>RFID article</h1>'
+                '<div class="ct-bs flex"><div class="rq">日期：2026-05-29 15:55:46</div></div>'
+                '<p>Real article body.</p></div>')
+        published = spider._extract_published_at(BeautifulSoup(html, "html.parser"))
+        self.assertEqual(datetime(2026, 5, 29, 15, 55, 46,
+                                  tzinfo=timezone(timedelta(hours=8))), published)
+        response = self.response("https://www.rfidworld.com.cn/news/2605_D5EAC2DCAFEF3B92.html", html)
+        self.assertEqual([], list(spider.parse_article(response)))
+        self.assertEqual(1, spider._time_filtered)
+
+    def test_sina_publication_field_with_adjacent_chinese_date_and_time(self):
+        for spider_type, html in (
+            (SinaNewsSpider, '<span id="pub_date">2026年10月12日14:56</span>'),
+            (SinaFinanceSpider, '<div class="date-source"><span class="date">2026年10月12日 14:56</span></div>'),
+        ):
+            with self.subTest(spider=spider_type.name):
+                spider = spider_type()
+                spider.cutoff = self.cutoff
+                published = spider._extract_published_at(BeautifulSoup(html, "html.parser"))
+                self.assertEqual(datetime(2026, 10, 12, 14, 56,
+                                          tzinfo=timezone(timedelta(hours=8))), published)
+                response = self.response("https://book.sina.com.cn/zixun/2026-10-12/doc-old.shtml", html)
+                self.assertEqual([], list(spider.parse_article(response)))
+                self.assertEqual(1, spider._time_filtered)
 
     def test_bvp_news_in_next_payload_without_links(self):
         posts = [

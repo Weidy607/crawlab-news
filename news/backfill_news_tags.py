@@ -7,6 +7,7 @@ import send_email_report as original
 from news_tagging import (
     FIELD_MAP, METADATA_COLUMN, classify_news_for_storage, ensure_metadata_column,
     has_metadata_column, read_stored_classification, report_row,
+    validate_news_category,
 )
 from output_paths import report_output_path
 
@@ -38,7 +39,8 @@ def fetch_candidates(connection, table, args):
     for row in rows:
         if not args.force:
             try:
-                read_stored_classification(dict(report_row(row), **{METADATA_COLUMN: row.get(METADATA_COLUMN)}))
+                metadata = read_stored_classification(dict(report_row(row), **{METADATA_COLUMN: row.get(METADATA_COLUMN)}))
+                validate_news_category(metadata["decision"])
                 continue
             except (ValueError, TypeError, KeyError):
                 pass

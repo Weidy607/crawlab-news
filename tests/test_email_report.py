@@ -11,6 +11,33 @@ import send_email_report as report
 import news_tagging as tagging
 
 
+class SummaryFormattingTests(unittest.TestCase):
+    def test_funding_roundup_keeps_each_company_in_one_bullet(self):
+        companies = [
+            "Qisuan Guangqi完成超5亿元人民币天使阶段融资，累计融资接近10亿元。公司开发用于AI工作负载的光子计算芯片，资金将用于芯片研发、电子系统集成及AI部署软件。",
+            "广象科技（Sunrising AI）完成数亿元人民币Pre-A轮融资，由春华资本领投。公司开发可适应生产现场变化的工业机器人及配套软件，Phi-Bot X1已在汽车制造的检测和物料搬运场景进行产线验证并获得商业订单。",
+            "印度工业AI公司Ripik.ai完成1400万美元B轮融资，由Gaja Capital领投，Accel和Force Ventures跟投。",
+        ]
+        row = {"标题(中文)": "创业融资新闻", "网站": "TechStartups",
+               "AI摘要(中文)": "\n".join("- " + company for company in companies)}
+        self.assertEqual(companies, report.format_summary_as_points(row["AI摘要(中文)"]))
+        markdown = report.build_mna_digest_list_markdown([row], "日报")
+        for company in companies:
+            self.assertIn("- " + company, markdown)
+        self.assertNotIn("\n- 公司开发", markdown)
+
+    def test_all_companies_survive_without_five_point_or_short_sentence_limits(self):
+        companies = [f"项目{i}融资。" for i in range(8)]
+        self.assertEqual(companies, report.format_summary_as_points("\n".join(companies)))
+
+    def test_paragraph_punctuation_numbers_and_english_names_are_preserved(self):
+        paragraph = "2026年Ripik.ai融资1400万美元。增长1.5%。"
+        self.assertEqual([paragraph], report.format_summary_as_points(paragraph))
+        english = "Ripik.ai raised $14 million. Gaja Capital led the round."
+        self.assertEqual([english], report.format_summary_as_points("- " + english))
+        self.assertEqual([], report.format_summary_as_points("\n- \n• "))
+
+
 class EmailReportSelectionTests(unittest.TestCase):
     def setUp(self):
         self.args = report.build_runtime_args(hours=24, limit=1000, dry_run=True)
