@@ -73,7 +73,9 @@ def parse_args(argv=None):
     parser.add_argument("--input-json", help="从 JSON 新闻列表回放，不查询数据库")
     parser.add_argument("--demo", action="store_true", help="使用明确标注的排版示例数据，不查询数据库；配合 --send 发送排版测试邮件")
     parser.add_argument("--dry-run", action="store_true", default=defaults.dry_run, help="只生成 HTML，不发送")
-    parser.add_argument("--send", action="store_true", help="明确发送新增日报；默认仅生成 HTML")
+    publication_mode = parser.add_mutually_exclusive_group()
+    publication_mode.add_argument("--send", action="store_true", help="明确发送新增日报；默认仅生成 HTML")
+    publication_mode.add_argument("--publish-only", action="store_true", help="从真实数据库生成并保存看板期次，不发送邮件")
     return parser.parse_args(argv)
 
 
@@ -426,9 +428,14 @@ def send_report(rows: List[Dict[str, Any]], args, email_config=None) -> bool:
 
 def run_email_report(args) -> int:
     daily_snapshot.reset_publication(args)
+    publish_only = bool(getattr(args, "publish_only", False))
+    if publish_only and (getattr(args, "send", False) or args.dry_run or getattr(args, "demo", False) or getattr(args, "input_json", None)):
+        print("仅看板发布只能使用真实数据库，不能与发送、dry-run、示例或 JSON 回放同时使用")
+        return 1
     send_requested = bool(getattr(args, "send", False) and not args.dry_run)
+    publication_requested = send_requested or publish_only
     print(f"全来源投资/并购报告: hours={args.hours} limit={args.limit} dry_run={args.dry_run}")
-    print("发送模式：按数据库标签筛选后生成HTML并自动发送邮件（不调用AI）" if send_requested else "预览模式：仅生成HTML文件", flush=True)
+    print("仅看板发布：保存真实日报期次，不发送邮件" if publish_only else "发送模式：按数据库标签筛选后生成HTML并自动发送邮件（不调用AI）" if send_requested else "预览模式：仅生成HTML文件", flush=True)
     print(f"保留原时间口径：从数据库当天零点往前 {args.hours // 24} 天起，按发布日期倒序")
     if args.hours <= 0 or args.limit < 0:
         print("--hours 必须大于 0，--limit 不得小于 0（0 表示完整收录）")
@@ -456,7 +463,7 @@ def run_email_report(args) -> int:
         if not getattr(args, "demo", False):
             rows = prepare_report_summaries(rows, ("zh", "en"))
         publication = None
-        if send_requested and not getattr(args, "demo", False):
+        if publication_requested and not getattr(args, "demo", False):
             rows = [row for items in group_rows_by_region(rows).values() for row in items]
             rows, publication = daily_snapshot.make_publication(
                 rows, args, "global", {lang: report_title(args, lang) for lang in ("zh", "en")},
@@ -464,7 +471,7 @@ def run_email_report(args) -> int:
                 lambda row, lang: article_summary(row, lang)[0], report_category_labels, source_region,
             )
             args.daily_email_html = {lang: build_report_html(rows, args, lang) for lang in ("zh", "en")}
-        filename_prefix = "all_sources_daily" if send_requested else "all_sources_daily_preview"
+        filename_prefix = "all_sources_daily" if publication_requested else "all_sources_daily_preview"
         output = report_output_path(
             f"{filename_prefix}_{now_china():%Y-%m-%d}{'_en' if language == 'en' else ''}.html",
             getattr(args, "output", None),
@@ -489,18 +496,22 @@ def run_email_report(args) -> int:
         print(f"{REGION_LABELS['zh'][region]}: {len(items)} 条")
     if not rows:
         print("本期暂无符合条件的新闻，将按发送模式发送无新闻通知邮件")
-    if args.dry_run or not getattr(args, "send", False):
+    if args.dry_run or not publication_requested:
         print("预览模式，不发送邮件；发送需显式使用 --send")
         return 0
-    if not original.email_enabled(args):
+    if not publish_only and not original.email_enabled(args):
         print("邮件配置不完整，请沿用原日报的 SMTP 和收件人配置")
         return 1
-    print("开始发送HTML日报，正文和附件均使用完整报告", flush=True)
+    print("保存看板日报，不发送邮件" if publish_only else "开始发送HTML日报，正文和附件均使用完整报告", flush=True)
     if publication is None:  # Explicit layout-test emails are never real publications.
         return 0 if send_report(rows, args) else 1
     try:
         connection = original.connect_ai_news_mysql(original.resolve_mysql_config(args))
         try:
+            if publish_only:
+                daily_snapshot.save_publication(connection, publication, args.daily_email_html, initial_status="not_sent")
+                print(f"看板日报已保存，未发送邮件: {publication['id']}", flush=True)
+                return 0
             daily_snapshot.save_publication(connection, publication, args.daily_email_html)
             print(f"日报期次已保存: {publication['id']}")
             success = send_report(rows, args)

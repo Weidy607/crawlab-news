@@ -41,6 +41,12 @@ python -m scrapy crawl bvp
 排版示例不写真实期次。同日重跑创建新期次，历史快照不随新闻摘要更新而变化；发送结果单独记录。
 新机制启用前的旧邮件没有对应快照，不根据今天的数据伪造历史原件。
 
+首次启用需要立即查看真实内容、但不发送邮件时，
+在 `news/` 目录按日报类型执行：`python send_all_sources_email_report.py --publish-only` 保存全球投研日报，
+`python send_email_report.py --publish-only` 保存 AI领域并购资讯监控日报。两者从真实数据库生成各自的固定期次，
+标记为“仅看板发布 · 未发送邮件”；不读取收件人、不调用 SMTP。不能与 `--send`、`--dry-run`、
+`--demo` 或 `--input-json` 混用。普通预览仍不保存期次；以后真实发送另建新期次，不修改此期。
+
 原日报继续使用 `news/send_email_report.py`（或 `scrapy crawl email_report`），保留原来的来源白名单和邮件主题。
 
 新增 `news/send_all_sources_email_report.py`，中文邮件主题为“全球投研日报”，不附加日期；指定 `--subject-suffix TEST` 时主题为“全球投研日报 - TEST”。取消来源白名单，按新闻源所属地区先显示“国外新闻”，再显示“国内新闻”，无法识别的来源最后单列“来源地区待确认”。组内按来源排列；中英文收件人沿用原日报配置。这里按来源归类，不判断报道事件的发生地。

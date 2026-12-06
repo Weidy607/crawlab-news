@@ -117,8 +117,10 @@ def make_publication(rows, args, report_type, titles, source_label, summary_poin
     return prepared, payload
 
 
-def save_publication(connection, payload, email_html):
+def save_publication(connection, payload, email_html, *, initial_status="prepared"):
     """One insert; publications are never overwritten, even on the same day."""
+    if initial_status not in {"prepared", "not_sent"}:
+        raise ValueError("新日报只能标记为待发送或仅看板发布")
     snapshot = {**payload, "emailHtml": email_html}
     serialized = json.dumps(snapshot, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
     digest = hashlib.sha256(serialized.encode("utf-8")).hexdigest()
@@ -127,9 +129,10 @@ def save_publication(connection, payload, email_html):
             cursor.execute(f"""INSERT INTO {TABLE}
                 (id, report_type, report_date, generated_at, item_count,
                  snapshot_hash, snapshot_json, delivery_status, delivery_json)
-                VALUES (%s,%s,%s,%s,%s,%s,%s,'prepared','{{}}')""",
+                VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s)""",
                 (payload["id"], payload["reportType"], payload["reportDate"],
-                 payload["generatedAt"], len(payload["items"]), digest, serialized))
+                 payload["generatedAt"], len(payload["items"]), digest, serialized,
+                 initial_status, json.dumps({"attempted": False}) if initial_status == "not_sent" else "{}"))
         connection.commit()
     except Exception:
         connection.rollback()

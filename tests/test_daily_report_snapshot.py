@@ -125,6 +125,80 @@ class DailyPublicationTests(unittest.TestCase):
         self.assertEqual(before, self.stored()[0])
         self.assertNotEqual(before[0], self.stored()[1][0])
 
+    def test_publish_only_saves_real_edition_without_smtp_or_recipient_configuration(self):
+        self.args.send = False
+        self.args.publish_only = True
+        with patch.object(original, "email_enabled", side_effect=AssertionError("publish-only must not check email configuration")), patch.object(
+            original, "get_recipients_by_language", side_effect=AssertionError("publish-only must not load recipients")
+        ):
+            self.assertEqual(0, self.run_report("global"))
+        self.smtp.assert_not_called()
+        report_id, digest, raw, status, delivery = self.stored()[0]
+        self.assertEqual("not_sent", status)
+        self.assertFalse(json.loads(delivery)["attempted"])
+        self.assertEqual(hashlib.sha256(raw.encode()).hexdigest(), digest)
+        payload = json.loads(raw)
+        self.assertEqual(41, payload["items"][0]["newsId"])
+        self.assertIn(report_id, payload["emailHtml"]["zh"])
+        self.assertEqual(1, len(payload["items"]))
+
+    def test_publish_only_cannot_publish_preview_demo_json_or_send(self):
+        self.args.send = False
+        self.args.publish_only = True
+        for flag, value in (("dry_run", True), ("demo", True), ("input_json", "sample.json"), ("send", True)):
+            with self.subTest(flag=flag), patch.object(self.args, flag, value, create=True):
+                self.assertEqual(1, self.run_report("global"))
+        self.assertEqual([], self.stored())
+        self.smtp.assert_not_called()
+
+    def test_original_publish_only_saves_original_scope_without_mail_configuration(self):
+        self.args.publish_only = True
+        with patch.object(original, "email_enabled", side_effect=AssertionError("No mail configuration")), patch.object(
+            original, "get_recipients_by_language", side_effect=AssertionError("No recipients")
+        ), patch("azure_ai._call_azure_openai", side_effect=AssertionError("No generation AI")):
+            self.assertEqual(0, self.run_report("original"))
+        self.smtp.assert_not_called()
+        report_id, digest, raw, status, delivery = self.stored()[0]
+        payload = json.loads(raw)
+        self.assertEqual("original", payload["reportType"])
+        self.assertEqual("not_sent", status)
+        self.assertFalse(json.loads(delivery)["attempted"])
+        self.assertEqual(hashlib.sha256(raw.encode()).hexdigest(), digest)
+        self.assertEqual(41, payload["items"][0]["newsId"])
+        self.assertIn(report_id, payload["emailHtml"]["zh"])
+        self.assertIn(report_id, payload["emailHtml"]["en"])
+
+    def test_original_publish_only_rejects_dry_run_before_fetch(self):
+        self.args.publish_only = True
+        self.args.dry_run = True
+        with patch.object(original, "fetch_invest_mna_news", side_effect=AssertionError("Must reject before fetching")):
+            self.assertEqual(1, self.run_report("original"))
+        self.assertEqual([], self.stored())
+        self.smtp.assert_not_called()
+
+    def test_original_publish_only_storage_failure_never_calls_smtp(self):
+        self.args.publish_only = True
+        self.connection.db.execute("DROP TABLE news_daily_report_runs")
+        self.assertEqual(1, self.run_report("original"))
+        self.smtp.assert_not_called()
+
+    def test_original_publish_only_cli_is_explicit_and_preserves_send_default(self):
+        self.assertTrue(original.parse_args(["--publish-only"]).publish_only)
+        self.assertFalse(original.parse_args([]).publish_only)
+        self.assertFalse(original.build_runtime_args().publish_only)
+
+    def test_publication_insert_cannot_claim_email_was_sent(self):
+        with self.assertRaises(ValueError):
+            snapshot.save_publication(self.connection, {}, {}, initial_status="sent")
+        self.assertEqual([], self.stored())
+
+    def test_publish_only_storage_failure_never_falls_through_to_smtp(self):
+        self.args.send = False
+        self.args.publish_only = True
+        self.connection.db.execute("DROP TABLE news_daily_report_runs")
+        self.assertEqual(1, self.run_report("global"))
+        self.smtp.assert_not_called()
+
     def test_preview_after_send_does_not_reuse_old_links_or_write_or_send(self):
         self.assertEqual(0, self.run_report("global"))
         self.args.dry_run = True

@@ -81,6 +81,7 @@ def build_runtime_args(**overrides: Any) -> argparse.Namespace:
         "email_to": "",
         "subject_suffix": os.getenv("EMAIL_REPORT_SUBJECT_SUFFIX", "").strip(),
         "dry_run": _get_env_bool("EMAIL_REPORT_DRY_RUN", False),
+        "publish_only": False,
     }
     for key, value in overrides.items():
         if value not in (None, ""):
@@ -95,7 +96,7 @@ def _safe_int(value: Any, default: int) -> int:
         return default
 
 
-def parse_args() -> argparse.Namespace:
+def parse_args(argv=None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description="从 news 工程的 ai_news 表读取投资/并购新闻并发送邮件"
     )
@@ -135,7 +136,12 @@ def parse_args() -> argparse.Namespace:
         default=defaults.dry_run,
         help="只读取并打印数量，不真正发送邮件",
     )
-    return parser.parse_args()
+    parser.add_argument(
+        "--publish-only",
+        action="store_true",
+        help="从真实数据库保存看板日报期次，不发送邮件；不能与 --dry-run 同时使用",
+    )
+    return parser.parse_args(argv)
 
 
 def _fetch_email_config_from_db(args: argparse.Namespace) -> Dict[str, Any]:
@@ -913,6 +919,10 @@ def fetch_invest_mna_news(args: argparse.Namespace) -> List[Dict[str, Any]]:
 
 def run_email_report(args: argparse.Namespace) -> int:
     daily_snapshot.reset_publication(args)
+    publish_only = bool(getattr(args, "publish_only", False))
+    if publish_only and args.dry_run:
+        print("❌ 仅看板发布不能与 dry-run 同时使用")
+        return 1
     print(
         "任务参数: "
         f"hours={args.hours} limit={args.limit} "
@@ -934,7 +944,7 @@ def run_email_report(args: argparse.Namespace) -> int:
 
     print(f"IT投研相关新闻: {len(invest_mna_news)} 条")
     if not invest_mna_news:
-        print("ℹ️ 本期暂无符合条件的新闻，将发送无新闻通知邮件")
+        print("ℹ️ 本期暂无符合条件的新闻" + ("，将保存空期次" if publish_only else "，将发送无新闻通知邮件"))
 
     invest_mna_news = group_rows_by_source(invest_mna_news)
     ordered_sources = []
@@ -951,7 +961,7 @@ def run_email_report(args: argparse.Namespace) -> int:
         print("🧪 dry-run 模式，不发送邮件")
         return 0
 
-    if not email_enabled(args):
+    if not publish_only and not email_enabled(args):
         print("❌ 邮件功能未配置，无法发送邮件")
         print(
             "需要设置 SMTP_SERVER / SMTP_PORT / SMTP_USER / SMTP_PASS / NEWS_EMAIL_TO；"
@@ -977,6 +987,10 @@ def run_email_report(args: argparse.Namespace) -> int:
         }
         connection = connect_ai_news_mysql(resolve_mysql_config(args))
         try:
+            if publish_only:
+                daily_snapshot.save_publication(connection, publication, args.daily_email_html, initial_status="not_sent")
+                print(f"看板日报已保存，未发送邮件: {publication['id']}")
+                return 0
             daily_snapshot.save_publication(connection, publication, args.daily_email_html)
             print(f"日报期次已保存: {publication['id']}")
             success = send_digest_email(invest_mna_news, period_name, args)
