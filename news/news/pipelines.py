@@ -17,6 +17,7 @@ import json
 
 from scrapy.exceptions import DropItem
 from news_tagging import (METADATA_COLUMN, classify_news_for_storage, ensure_metadata_column, report_row)
+from news_titles import normalize_title, title_is_usable
 
 from news.items import CommentItem
 from news.utils.timefinder import TimeFinder
@@ -371,7 +372,7 @@ class TechCrunchMySQLPipeline(object):
                 best_cjk = candidate_cjk
         return best
 
-    def _translate_checked(self, text, target_lang, spider):
+    def _translate_checked(self, text, target_lang, spider, *, title=False):
         if not text or not self._translate_text_azure:
             return ""
         for use_cache in (True, False):
@@ -383,7 +384,8 @@ class TechCrunchMySQLPipeline(object):
                 except TypeError:
                     translated = self._translate_text_azure(text, target_lang=target_lang)
                 translated = self._repair_mojibake(self._safe_str(translated))
-                if self._is_usable_translation(translated, target_lang):
+                if (self._is_usable_translation(translated, target_lang)
+                        and (not title or title_is_usable(translated, target_lang))):
                     return translated
             except Exception as exc:
                 if not self._warned_ai_enrich:
@@ -533,10 +535,10 @@ class TechCrunchMySQLPipeline(object):
             )
 
         if not row.get("title_zh") and row.get("title_en") and self._translate_text_azure:
-            row["title_zh"] = self._translate_checked(row["title_en"], "zh", spider)[:500]
+            row["title_zh"] = self._translate_checked(row["title_en"], "zh", spider, title=True)[:500]
 
         if not row.get("title_en") and row.get("title_zh") and self._translate_text_azure:
-            row["title_en"] = self._translate_checked(row["title_zh"], "en", spider)[:500]
+            row["title_en"] = self._translate_checked(row["title_zh"], "en", spider, title=True)[:500]
 
         # AI fields must contain actual model output. Never relabel source meta
         # descriptions or locally extracted content summaries as AI summaries.
@@ -634,6 +636,15 @@ class TechCrunchMySQLPipeline(object):
             "content_summary_en", "ai_summary_zh", "ai_summary_en", "content_full",
         ):
             row[field] = self._repair_mojibake(row[field])
+
+        for language in ("zh", "en"):
+            field = "title_" + language
+            row[field] = normalize_title(row[field])
+            if row[field] and not title_is_usable(row[field], language):
+                other = "title_" + ("en" if language == "zh" else "zh")
+                if not row[other]:
+                    row[other] = row[field]
+                row[field] = ""
 
         # A corrupted Chinese fallback can look Latin-heavy before repair. Do not
         # preserve it as an English translation; let enrichment translate again.

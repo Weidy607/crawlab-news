@@ -11,6 +11,7 @@ import os
 from datetime import datetime, timezone
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 from uuid import uuid4
+from news_titles import publication_titles
 
 
 TABLE = "news_daily_report_runs"
@@ -85,6 +86,8 @@ def make_publication(rows, args, report_type, titles, source_label, summary_poin
     prepared = copy.deepcopy(rows)
     items = []
     for index, row in enumerate(prepared, 1):
+        item_titles = publication_titles(row)
+        row["标题(中文)"], row["标题(英文)"] = item_titles["zh"], item_titles["en"]
         key = f"item-{index:04d}"
         row["daily_item_key"] = key
         row["daily_item_url"] = report_url(report_id, key)
@@ -93,8 +96,7 @@ def make_publication(rows, args, report_type, titles, source_label, summary_poin
         decision = metadata.get("decision") or {}
         items.append({
             "key": key, "newsId": row.get("news_id"),
-            "title": {"zh": str(row.get("标题(中文)") or row.get("标题(英文)") or "未命名新闻"),
-                      "en": str(row.get("标题(英文)") or row.get("标题(中文)") or "Untitled News")},
+            "title": item_titles,
             "url": str(row.get("链接") or ""), "source": source_label(row),
             "sourceRegion": region(row), "publishDate": str(row.get("发布日期") or ""),
             "category": decision.get("news_category") or "UNCLASSIFIED",

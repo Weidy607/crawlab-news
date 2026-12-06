@@ -208,7 +208,7 @@ class NewsTaggingTests(unittest.TestCase):
         self.assertNotIn("SET ai_summary", sql)
 
     def test_entire_send_path_uses_only_stored_tags_and_summaries(self):
-        row, _, _ = self.classify()
+        row, _, _ = self.classify({**self.row(), "标题(中文)": "Acme软件公司完成融资"})
         output_dir = Path(__file__).resolve().parents[1] / "output"
         output_dir.mkdir(exist_ok=True)
         with tempfile.TemporaryDirectory(dir=output_dir) as directory:

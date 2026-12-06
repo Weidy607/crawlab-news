@@ -125,6 +125,24 @@ class DailyPublicationTests(unittest.TestCase):
         self.assertEqual(before, self.stored()[0])
         self.assertNotEqual(before[0], self.stored()[1][0])
 
+    def test_both_reports_reject_untranslated_titles_before_storage_or_smtp(self):
+        for kind in ("original", "global"):
+            for language, bad_title in (("中文", "English source title"), ("中文", ""),
+                                        ("中文", "OpenAI's annualized 收入 报告edly hovers at $50B"),
+                                        ("英文", "纯中文标题")):
+                with self.subTest(kind=kind, language=language, title=bad_title):
+                    with patch.dict(self.rows[0], {f"标题({language})": bad_title}):
+                        self.assertEqual(1, self.run_report(kind))
+                    self.assertEqual([], self.stored())
+                    self.smtp.assert_not_called()
+
+    def test_entity_decoding_is_shared_by_snapshot_and_email(self):
+        self.rows[0]["标题(英文)"] = "OpenAI&#8217;s revenue"
+        self.assertEqual(0, self.run_report("original"))
+        payload = json.loads(self.stored()[0][2])
+        self.assertEqual("OpenAI’s revenue", payload["items"][0]["title"]["en"])
+        self.assertIn("OpenAI’s revenue", payload["emailHtml"]["en"])
+
     def test_publish_only_saves_real_edition_without_smtp_or_recipient_configuration(self):
         self.args.send = False
         self.args.publish_only = True
