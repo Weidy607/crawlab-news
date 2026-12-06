@@ -11,11 +11,23 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "news"))
 import send_all_sources_email_report as report
 import send_email_report as original
 import news_tagging as tagging
+from daily_report_fixtures import WINDOW
 
 
 class AllSourcesEmailReportTests(unittest.TestCase):
     def setUp(self):
         self.args = original.build_runtime_args(hours=24, limit=1000, dry_run=True)
+        self.args.daily_window = dict(WINDOW)
+        self.args.daily_delivery = {"total": 1, "accepted": 1}
+        for mocked in (
+            patch.dict("os.environ", {"NEWS_DASHBOARD_URL": "https://dashboard.example/dashboard/"}),
+            patch.object(original, "resolve_mysql_config", return_value={}),
+            patch.object(original, "connect_ai_news_mysql", return_value=MagicMock()),
+            patch.object(report.daily_snapshot, "save_publication"),
+            patch.object(report.daily_snapshot, "record_delivery"),
+        ):
+            mocked.start()
+            self.addCleanup(mocked.stop)
         (Path(__file__).resolve().parents[1] / "output").mkdir(exist_ok=True)
         temporary = tempfile.TemporaryDirectory(dir=Path(__file__).resolve().parents[1] / "output")
         self.addCleanup(temporary.cleanup)
@@ -33,6 +45,7 @@ class AllSourcesEmailReportTests(unittest.TestCase):
     def test_new_query_reads_all_sources_without_topic_tag_or_keyword_prefilter(self):
         connection = MagicMock()
         cursor = connection.cursor.return_value.__enter__.return_value
+        cursor.fetchone.return_value = WINDOW
         cursor.fetchall.return_value = [{"website": "东方财富", "title_zh": "投资", "publish_date": "2026-11-13"}]
         with patch.object(original, "resolve_mysql_config", return_value={"table": "ai_news"}), patch.object(
             original, "connect_ai_news_mysql", return_value=connection
@@ -41,9 +54,9 @@ class AllSourcesEmailReportTests(unittest.TestCase):
         query, params = cursor.execute.call_args.args
         self.assertNotIn("TRIM(website)", query)
         self.assertNotIn("LIKE", query.upper())
-        self.assertIn("DATE_SUB(CURDATE(), INTERVAL %s DAY)", query)
-        self.assertIn("publish_date < DATE_ADD(CURDATE(), INTERVAL 1 DAY)", query)
-        self.assertEqual((1,), params)
+        self.assertIn("publish_date >= %s", query)
+        self.assertIn("publish_date < %s", query)
+        self.assertEqual((WINDOW["window_start"], WINDOW["window_end"]), params)
         self.assertNotIn("LIMIT", query.upper())
         self.assertEqual("东方财富", rows[0]["网站"])
         connection.close.assert_called_once()
@@ -51,6 +64,7 @@ class AllSourcesEmailReportTests(unittest.TestCase):
     def test_original_daily_report_still_has_its_source_allowlist(self):
         connection = MagicMock()
         cursor = connection.cursor.return_value.__enter__.return_value
+        cursor.fetchone.return_value = WINDOW
         cursor.fetchall.return_value = []
         with patch.object(original, "resolve_mysql_config", return_value={"table": "ai_news"}), patch.object(
             original, "connect_ai_news_mysql", return_value=connection
@@ -58,12 +72,13 @@ class AllSourcesEmailReportTests(unittest.TestCase):
             original.fetch_invest_mna_news(self.args)
         query, params = cursor.execute.call_args.args
         self.assertIn("TRIM(website) IN", query)
-        self.assertEqual(list(original.DAILY_WEBSITE_ALLOWLIST), params[1:])
+        self.assertEqual(list(original.DAILY_WEBSITE_ALLOWLIST), params[2:])
 
     def test_complete_report_has_no_sql_item_limit(self):
         self.args.limit = 0
         connection = MagicMock()
         cursor = connection.cursor.return_value.__enter__.return_value
+        cursor.fetchone.return_value = WINDOW
         cursor.fetchall.return_value = []
         with patch.object(original, "resolve_mysql_config", return_value={"table": "ai_news"}), patch.object(
             original, "connect_ai_news_mysql", return_value=connection
@@ -71,7 +86,7 @@ class AllSourcesEmailReportTests(unittest.TestCase):
             report.fetch_news(self.args)
         query, params = cursor.execute.call_args.args
         self.assertNotIn("LIMIT", query.upper())
-        self.assertEqual((1,), params)
+        self.assertEqual((WINDOW["window_start"], WINDOW["window_end"]), params)
         self.assertIn("不设条数上限", report.build_report_html(self.rows, self.args))
 
     def test_new_report_defaults_to_unlimited_independently_of_original_report(self):

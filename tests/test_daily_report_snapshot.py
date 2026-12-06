@@ -1,0 +1,170 @@
+import contextlib
+import hashlib
+import io
+import json
+import sqlite3
+import sys
+import unittest
+from pathlib import Path
+from unittest.mock import MagicMock, patch
+from urllib.parse import parse_qs, urlsplit
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "news"))
+import daily_report_snapshot as snapshot
+import send_email_report as original
+import send_all_sources_email_report as global_report
+from daily_report_fixtures import WINDOW
+
+
+class Cursor:
+    def __init__(self, db):
+        self.cursor = db.cursor()
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *args):
+        self.cursor.close()
+
+    def execute(self, query, args):
+        return self.cursor.execute(query.replace("%s", "?"), args)
+
+
+class Connection:
+    """Exercise actual INSERT/UPDATE and commit/rollback using an isolated DB."""
+    def __init__(self):
+        self.db = sqlite3.connect(":memory:")
+        self.db.execute("""CREATE TABLE news_daily_report_runs (
+            id TEXT PRIMARY KEY, report_type TEXT, report_date TEXT, generated_at TEXT,
+            item_count INTEGER, snapshot_hash TEXT, snapshot_json TEXT,
+            delivery_status TEXT, delivery_json TEXT)""")
+
+    def cursor(self): return Cursor(self.db)
+    def commit(self): self.db.commit()
+    def rollback(self): self.db.rollback()
+    def close(self): pass  # Keep the fixture available for post-send assertions.
+
+
+class DailyPublicationTests(unittest.TestCase):
+    def setUp(self):
+        self.connection = Connection()
+        self.addCleanup(self.connection.db.close)
+        self.rows = [{
+            "news_id": 41, "网站": "TechCrunch", "链接": "https://techcrunch.com/example",
+            "标题(中文)": "【验收样例】软件融资", "标题(英文)": "Acceptance fixture: software funding",
+            "发布日期": "2026-12-05", "完整内容": "PRIVATE FULL ARTICLE NEVER PUBLISHED",
+            "AI摘要(中文)": "- 软件公司融资500万美元。\n- 用于产品研发。",
+            "AI摘要(英文)": "- The software company raised $5 million.\n- For product development.",
+            "email_report_metadata": {"status": "ok", "decision": {"news_category": "FUNDING", "sector": "ENTERPRISE_SOFTWARE", "topic": "CAPITAL"}},
+        }]
+        self.smtp = MagicMock()
+        self.smtp.return_value.__enter__.return_value.send_message.return_value = {}
+        config = {"smtp_user": "sender@example.com", "smtp_pass": "test-only", "smtp_server": "smtp.example.com", "smtp_port": 465}
+        for mocked in (
+            patch.dict("os.environ", {"NEWS_DASHBOARD_URL": "https://dashboard.example/dashboard/#/news-monitoring"}),
+            patch.object(original, "resolve_mysql_config", return_value={}),
+            patch.object(original, "connect_ai_news_mysql", return_value=self.connection),
+            patch.object(original, "resolve_email_config", return_value=config),
+            patch.object(original, "email_enabled", return_value=True),
+            patch.object(original, "get_recipients_by_language", return_value={"zh": [{"email": "zh@example.com"}], "en": [{"email": "en@example.com"}]}),
+            patch.object(original.smtplib, "SMTP_SSL", self.smtp),
+            patch.object(original, "fetch_invest_mna_news", side_effect=lambda args: self.rows),
+            patch.object(global_report, "fetch_news", side_effect=lambda args: self.rows),
+            patch.object(global_report, "filter_tagged_news", side_effect=lambda rows: (rows, [])),
+        ):
+            mocked.start()
+            self.addCleanup(mocked.stop)
+        capture = contextlib.redirect_stdout(io.StringIO())
+        capture.__enter__()
+        self.addCleanup(capture.__exit__, None, None, None)
+        self.args = original.build_runtime_args(dry_run=False)
+        self.args.daily_window = dict(WINDOW)
+        self.args.send = True
+        self.args.limit = 0
+        self.args.output = str(Path(__file__).resolve().parents[1] / "output" / "daily-snapshot-tests" / "preview.html")
+
+    def run_report(self, kind):
+        self.args.limit = 1000 if kind == "original" else 0
+        module = original if kind == "original" else global_report
+        return module.run_email_report(self.args)
+
+    def stored(self):
+        return self.connection.db.execute("SELECT id, snapshot_hash, snapshot_json, delivery_status, delivery_json FROM news_daily_report_runs ORDER BY rowid").fetchall()
+
+    def test_both_daily_types_freeze_bilingual_content_and_use_exact_stored_email_html(self):
+        for kind in ("original", "global"):
+            with self.subTest(kind=kind):
+                self.assertEqual(0, self.run_report(kind))
+                report_id, digest, raw, status, delivery = self.stored()[-1]
+                payload = json.loads(raw)
+                self.assertEqual(kind, payload["reportType"])
+                self.assertEqual("sent", status)
+                self.assertEqual(2, json.loads(delivery)["accepted"])
+                self.assertEqual(hashlib.sha256(raw.encode()).hexdigest(), digest)
+                self.assertEqual(41, payload["items"][0]["newsId"])
+                self.assertEqual(["软件公司融资500万美元。", "用于产品研发。"], payload["items"][0]["summary"]["zh"])
+                self.assertEqual("FUNDING", payload["items"][0]["category"])
+                self.assertEqual(WINDOW["window_start"], payload["windowStart"])
+                self.assertNotIn("PRIVATE FULL ARTICLE", raw)
+                self.assertNotIn("zh@example.com", raw)
+                self.assertNotIn("test-only", raw)
+                messages = self.smtp.return_value.__enter__.return_value.send_message.call_args_list[-2:]
+                for language, call in zip(("zh", "en"), messages):
+                    body = call.args[0].get_payload()[0].get_payload(decode=True).decode("utf-8")
+                    self.assertEqual(payload["emailHtml"][language], body)
+                    self.assertIn(report_id, body)
+                    self.assertIn("item=item-0001", body)
+                self.assertNotIn("daily_item_url", self.rows[0])  # No mutation of fetched rows.
+        self.assertNotEqual(self.stored()[0][0], self.stored()[1][0])
+
+    def test_same_day_rerun_creates_new_edition_without_changing_previous_content(self):
+        self.assertEqual(0, self.run_report("global"))
+        before = self.stored()[0]
+        self.rows[0]["AI摘要(中文)"] = "后续变更，不应影响已发日报。"
+        self.assertEqual(0, self.run_report("global"))
+        self.assertEqual(before, self.stored()[0])
+        self.assertNotEqual(before[0], self.stored()[1][0])
+
+    def test_preview_after_send_does_not_reuse_old_links_or_write_or_send(self):
+        self.assertEqual(0, self.run_report("global"))
+        self.args.dry_run = True
+        self.smtp.reset_mock()
+        self.assertEqual(0, self.run_report("global"))
+        self.assertEqual(1, len(self.stored()))
+        self.smtp.assert_not_called()
+        self.assertNotIn("reportId=", Path(self.args.output).read_text(encoding="utf-8"))
+
+    def test_insert_failure_blocks_smtp(self):
+        self.connection.db.execute("DROP TABLE news_daily_report_runs")
+        for kind in ("original", "global"):
+            self.assertEqual(1, self.run_report(kind))
+        self.smtp.assert_not_called()
+
+    def test_invalid_or_missing_dashboard_link_blocks_smtp_and_storage(self):
+        for value in ("", "javascript:alert(1)", "https://user:secret@example.com", "https://example.com/?token=private"):
+            with self.subTest(value=value), patch.dict("os.environ", {"NEWS_DASHBOARD_URL": value}):
+                self.assertEqual(1, self.run_report("global"))
+                self.assertEqual([], self.stored())
+        self.smtp.assert_not_called()
+
+    def test_partial_refusal_and_uncertain_delivery_are_not_reported_as_sent(self):
+        smtp_instance = self.smtp.return_value.__enter__.return_value
+        for kind in ("original", "global"):
+            smtp_instance.send_message.side_effect = [{}, {"en@example.com": (550, "refused")}]
+            self.assertEqual(1, self.run_report(kind))
+            self.assertEqual("partial", self.stored()[-1][3])
+            smtp_instance.send_message.side_effect = [{}, TimeoutError("unknown after DATA")]
+            self.assertEqual(1, self.run_report(kind))
+            self.assertEqual("uncertain", self.stored()[-1][3])
+
+    def test_report_links_preserve_path_and_use_hash_router(self):
+        for base in ("https://example.com/dashboard/", "https://example.com/dashboard/#/news-monitoring?lang=en"):
+            url = snapshot.report_url("id", "item-0001", base)
+            self.assertEqual("/dashboard/", urlsplit(url).path)
+            query = parse_qs(urlsplit(urlsplit(url).fragment).query)
+            self.assertEqual(["id"], query["reportId"])
+            self.assertEqual(["item-0001"], query["item"])
+
+
+if __name__ == "__main__":
+    unittest.main()

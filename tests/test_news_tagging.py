@@ -10,6 +10,7 @@ import news_tagging as tagging
 import send_all_sources_email_report as report
 import backfill_news_tags as backfill
 from news.pipelines import TechCrunchMySQLPipeline
+from daily_report_fixtures import WINDOW
 
 
 class NewsTaggingTests(unittest.TestCase):
@@ -213,8 +214,11 @@ class NewsTaggingTests(unittest.TestCase):
         with tempfile.TemporaryDirectory(dir=output_dir) as directory:
             args = report.parse_args(["--send", "--email-to", "reader@example.com", "--output", str(Path(directory) / "report.html")])
             args.dry_run = False
+            args.daily_window = dict(WINDOW)
             config = {"smtp_user": "sender@example.com", "smtp_pass": "test", "smtp_server": "smtp.example.com", "smtp_port": 465}
-            with patch.object(report, "fetch_news", return_value=[row]), patch.object(report.original, "email_enabled", return_value=True), patch.object(
+            with patch.dict("os.environ", {"NEWS_DASHBOARD_URL": "https://dashboard.example/dashboard/"}), patch.object(
+                report.original, "connect_ai_news_mysql", return_value=MagicMock()
+            ), patch.object(report.daily_snapshot, "save_publication"), patch.object(report.daily_snapshot, "record_delivery"), patch.object(report, "fetch_news", return_value=[row]), patch.object(report.original, "email_enabled", return_value=True), patch.object(
                 report.original, "resolve_email_config", return_value=config
             ), patch.object(report.smtplib, "SMTP_SSL") as smtp, patch("azure_ai._call_azure_openai", side_effect=AssertionError("email must not call AI")) as ai:
                 smtp.return_value.__enter__.return_value.send_message.return_value = {}

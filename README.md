@@ -33,6 +33,14 @@ python -m scrapy crawl bvp
 
 ## 两份独立日报
 
+两份真实日报现会在发送前把最终清单、双语摘要、分类及 HTML 保存到新闻库的
+`news_daily_report_runs`，邮件提供“查看本期日报”和单条定位链接。先部署看板服务并执行
+`quick-spider-admin/server/db/migrations/20261206_news_daily_report_runs.sql`，再给两个日报任务配置
+`NEWS_DASHBOARD_URL=https://news.example.com/dashboard/`（示例，请换成实际公开看板地址），
+并上传包含 `daily_report_snapshot.py` 的项目代码。缺少配置或保存失败会停止真实发送；预览、dry-run 和
+排版示例不写真实期次。同日重跑创建新期次，历史快照不随新闻摘要更新而变化；发送结果单独记录。
+新机制启用前的旧邮件没有对应快照，不根据今天的数据伪造历史原件。
+
 原日报继续使用 `news/send_email_report.py`（或 `scrapy crawl email_report`），保留原来的来源白名单和邮件主题。
 
 新增 `news/send_all_sources_email_report.py`，中文邮件主题为“全球投研日报”，不附加日期；指定 `--subject-suffix TEST` 时主题为“全球投研日报 - TEST”。取消来源白名单，按新闻源所属地区先显示“国外新闻”，再显示“国内新闻”，无法识别的来源最后单列“来源地区待确认”。组内按来源排列；中英文收件人沿用原日报配置。这里按来源归类，不判断报道事件的发生地。

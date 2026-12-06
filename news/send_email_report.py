@@ -25,6 +25,7 @@ CURRENT_DIR = Path(__file__).resolve().parent
 
 from news.settings import AI_NEWS_MYSQL  # noqa: E402
 from news_tagging import FIELD_MAP, METADATA_COLUMN, filter_tagged_news, has_metadata_column, report_category_labels  # noqa: E402
+import daily_report_snapshot as daily_snapshot
 
 
 DAILY_WEBSITE_ALLOWLIST = (
@@ -588,6 +589,8 @@ def build_mna_digest_list_markdown(rows: List[Dict[str, Any]], period_name: str,
             content.append(" | ".join(info_parts))
             content.append("")
             content.append(f"**Link**: [Read More]({link})")
+            if row.get("daily_item_url"):
+                content.append(f"[View this item]({daily_snapshot.language_url(row['daily_item_url'], 'en')})")
             content.append("")
             if summary:
                 content.append("**Summary:**")
@@ -633,6 +636,8 @@ def build_mna_digest_list_markdown(rows: List[Dict[str, Any]], period_name: str,
         content.append(" | ".join(info_parts))
         content.append("")
         content.append(f"**链接**: [查看原文]({link})")
+        if row.get("daily_item_url"):
+            content.append(f"[在看板中查看本条]({daily_snapshot.language_url(row['daily_item_url'], 'zh')})")
         content.append("")
         if summary:
             content.append("**摘要:**")
@@ -720,6 +725,7 @@ def send_digest_email(rows: List[Dict[str, Any]], period_name: str, args: argpar
     today = datetime.now().strftime("%Y-%m-%d")
     success_count = 0
     total_count = 0
+    uncertain_count = 0
 
     print(f"\n=== 准备发送邮件报告 ===")
     print(f"📊 新闻数量: {len(rows)} 条")
@@ -742,6 +748,7 @@ def send_digest_email(rows: List[Dict[str, Any]], period_name: str, args: argpar
             subject = f"AI领域并购资讯监控{period_name} - {today}"
             markdown_content = build_mna_digest_list_markdown(rows, period_name, language="zh")
         html_content = markdown_to_html(markdown_content)
+        html_content = getattr(args, "daily_email_html", {}).get(lang, html_content)
 
         message = MIMEMultipart()
         message["From"] = email_cfg["smtp_user"]
@@ -770,13 +777,15 @@ def send_digest_email(rows: List[Dict[str, Any]], period_name: str, args: argpar
                 print(f"⚠️ {lang.upper()}版本部分发送失败: {result}")
             else:
                 print(f"✅ {lang.upper()}版本邮件发送成功")
-                success_count += len(recipient_emails)
+            success_count += len(recipient_emails) - len(result)
         except Exception as exc:
+            uncertain_count += len(recipient_emails)
             print(f"❌ {lang.upper()}版本邮件发送异常: {exc}")
 
     print(f"\n=== 邮件发送总结 ===")
     print(f"✅ 成功发送: {success_count}/{total_count} 人")
-    return success_count > 0
+    args.daily_delivery = {"total": total_count, "accepted": success_count, "uncertain": uncertain_count}
+    return total_count > 0 and success_count == total_count
 
 
 def resolve_mysql_config(args: argparse.Namespace) -> Dict[str, Any]:
@@ -849,17 +858,17 @@ def fetch_invest_mna_news(args: argparse.Namespace) -> List[Dict[str, Any]]:
     """Use the global daily's stored classification within the original sources."""
     mysql_cfg = resolve_mysql_config(args)
     daily_website_filter = ""
-    query_params: List[Any] = [args.hours // 24]
+    query_params: List[Any] = []
     if args.hours == 24:
         placeholders = ", ".join(["%s"] * len(DAILY_WEBSITE_ALLOWLIST))
         daily_website_filter = f"AND TRIM(website) IN ({placeholders})"
         query_params.extend(DAILY_WEBSITE_ALLOWLIST)
 
     query = f"""
-    SELECT {METADATA_COLUMN}, {', '.join(FIELD_MAP)}
+    SELECT id, {METADATA_COLUMN}, {', '.join(FIELD_MAP)}
     FROM `{mysql_cfg['table']}`
-    WHERE publish_date >= DATE_SUB(CURDATE(), INTERVAL %s DAY)
-      AND publish_date < DATE_ADD(CURDATE(), INTERVAL 1 DAY)
+    WHERE publish_date >= %s
+      AND publish_date < %s
       {daily_website_filter}
     ORDER BY publish_date DESC
     """
@@ -879,6 +888,8 @@ def fetch_invest_mna_news(args: argparse.Namespace) -> List[Dict[str, Any]]:
         connection.ping(reconnect=True)
         if not has_metadata_column(connection, mysql_cfg["table"]):
             raise RuntimeError("数据库尚未补充日报标签，请先运行 backfill_news_tags.py --execute")
+        args.daily_window = daily_snapshot.capture_window(connection, args.hours)
+        query_params = [args.daily_window["window_start"], args.daily_window["window_end"], *query_params]
         with connection.cursor(pymysql.cursors.DictCursor) as cursor:
             cursor.execute(query, query_params)
             results = cursor.fetchall()
@@ -887,7 +898,7 @@ def fetch_invest_mna_news(args: argparse.Namespace) -> List[Dict[str, Any]]:
 
     converted_results = [
         {**{label: str(row.get(field) or "") for field, label in FIELD_MAP.items()},
-         METADATA_COLUMN: row.get(METADATA_COLUMN)}
+         METADATA_COLUMN: row.get(METADATA_COLUMN), "news_id": row.get("id")}
         for row in results
     ]
     selected, _ = filter_tagged_news(converted_results)
@@ -901,6 +912,7 @@ def fetch_invest_mna_news(args: argparse.Namespace) -> List[Dict[str, Any]]:
 
 
 def run_email_report(args: argparse.Namespace) -> int:
+    daily_snapshot.reset_publication(args)
     print(
         "任务参数: "
         f"hours={args.hours} limit={args.limit} "
@@ -947,7 +959,33 @@ def run_email_report(args: argparse.Namespace) -> int:
         )
         return 1
 
-    success = send_digest_email(invest_mna_news, period_name, args)
+    try:
+        invest_mna_news, publication = daily_snapshot.make_publication(
+            invest_mna_news, args, "original",
+            {"zh": f"AI领域并购资讯监控{period_name}",
+             "en": f"AI M&A Intelligence Monitor {build_period_name_en(args.hours, args.subject_suffix)}"},
+            lambda row: _extract_source_label(str(row.get("网站") or ""), str(row.get("链接") or "")),
+            lambda row, lang: format_summary_as_points(_pick_summary(row, lang)), report_category_labels,
+            intro={lang: generate_core_insight(invest_mna_news, period_name if lang == "zh" else build_period_name_en(args.hours, args.subject_suffix), lang)
+                   for lang in ("zh", "en")} if invest_mna_news else {},
+        )
+        args.daily_email_html = {
+            lang: markdown_to_html(build_mna_digest_list_markdown(
+                invest_mna_news, period_name if lang == "zh" else build_period_name_en(args.hours, args.subject_suffix), lang)).replace(
+                    "<body>", "<body>" + daily_snapshot.link_html(args.daily_report_url, lang), 1)
+            for lang in ("zh", "en")
+        }
+        connection = connect_ai_news_mysql(resolve_mysql_config(args))
+        try:
+            daily_snapshot.save_publication(connection, publication, args.daily_email_html)
+            print(f"日报期次已保存: {publication['id']}")
+            success = send_digest_email(invest_mna_news, period_name, args)
+            daily_snapshot.record_delivery(connection, publication["id"], args.daily_delivery)
+        finally:
+            connection.close()
+    except Exception as exc:
+        print(f"❌ 日报保存或发送状态记录失败: {exc}。如已尝试SMTP发送，请核对状态，勿直接重复发送。")
+        return 1
     if success:
         print("✅ 邮件报告发送成功")
         return 0

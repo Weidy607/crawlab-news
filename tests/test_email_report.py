@@ -9,6 +9,7 @@ from unittest.mock import MagicMock, patch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "news"))
 import send_email_report as report
 import news_tagging as tagging
+from daily_report_fixtures import WINDOW
 
 
 class SummaryFormattingTests(unittest.TestCase):
@@ -43,6 +44,7 @@ class EmailReportSelectionTests(unittest.TestCase):
         self.args = report.build_runtime_args(hours=24, limit=1000, dry_run=True)
         self.connection = MagicMock()
         self.cursor = self.connection.cursor.return_value.__enter__.return_value
+        self.cursor.fetchone.return_value = WINDOW
         for mocked in (
             patch.object(report, "resolve_mysql_config", return_value={"table": "ai_news"}),
             patch.object(report, "connect_ai_news_mysql", return_value=self.connection),
@@ -78,17 +80,18 @@ class EmailReportSelectionTests(unittest.TestCase):
         with patch("azure_ai._call_azure_openai", side_effect=AssertionError("筛选不得调用AI")):
             selected = report.fetch_invest_mna_news(self.args)
         candidates = [
-            {**tagging.report_row(row), tagging.METADATA_COLUMN: row[tagging.METADATA_COLUMN]}
+            {**tagging.report_row(row), tagging.METADATA_COLUMN: row[tagging.METADATA_COLUMN], "news_id": row.get("id")}
             for row in self.cursor.fetchall.return_value
         ]
         self.assertEqual(tagging.filter_tagged_news(candidates)[0], selected)
         self.assertEqual(["软件行业动态"], [row["标题(中文)"] for row in selected])
         query, params = self.cursor.execute.call_args.args
         self.assertIn("TRIM(website) IN", query)
-        self.assertEqual([1, *report.DAILY_WEBSITE_ALLOWLIST], params)
+        self.assertEqual([WINDOW["window_start"], WINDOW["window_end"], *report.DAILY_WEBSITE_ALLOWLIST], params)
         self.assertNotIn("LIKE", query.upper())
         self.assertNotIn("LIMIT", query.upper())
-        self.assertIn("publish_date < DATE_ADD(CURDATE(), INTERVAL 1 DAY)", query)
+        self.assertIn("publish_date < %s", query)
+        self.assertEqual((1,), self.cursor.execute.call_args_list[0].args[1])
         self.connection.close.assert_called_once()
 
     def test_limit_applies_after_classification(self):
@@ -127,6 +130,17 @@ class EmailReportSelectionTests(unittest.TestCase):
 class EmptyEmailReportTests(unittest.TestCase):
     def setUp(self):
         self.args = report.build_runtime_args(dry_run=False)
+        self.args.daily_window = dict(WINDOW)
+        self.args.daily_delivery = {"total": 1, "accepted": 1}
+        for mocked in (
+            patch.dict("os.environ", {"NEWS_DASHBOARD_URL": "https://dashboard.example/dashboard/"}),
+            patch.object(report, "resolve_mysql_config", return_value={}),
+            patch.object(report, "connect_ai_news_mysql", return_value=MagicMock()),
+            patch.object(report.daily_snapshot, "save_publication"),
+            patch.object(report.daily_snapshot, "record_delivery"),
+        ):
+            mocked.start()
+            self.addCleanup(mocked.stop)
         capture = contextlib.redirect_stdout(io.StringIO())
         capture.__enter__()
         self.addCleanup(capture.__exit__, None, None, None)

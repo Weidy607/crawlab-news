@@ -17,6 +17,7 @@ from typing import Any, Dict, List
 from urllib.parse import urlsplit
 
 import send_email_report as original
+import daily_report_snapshot as daily_snapshot
 from output_paths import report_output_path
 from news_tagging import FIELD_MAP, METADATA_COLUMN, filter_tagged_news, has_metadata_column, report_category_labels
 
@@ -115,25 +116,25 @@ def fetch_news(args) -> List[Dict[str, Any]]:
     mysql_cfg = original.resolve_mysql_config(args)
     fields = dict(FIELD_MAP)
     query = f"""
-        SELECT {', '.join(fields)} FROM `{mysql_cfg['table']}`
-        WHERE publish_date >= DATE_SUB(CURDATE(), INTERVAL %s DAY)
-          AND publish_date < DATE_ADD(CURDATE(), INTERVAL 1 DAY)
+        SELECT {METADATA_COLUMN}, id, {', '.join(fields)} FROM `{mysql_cfg['table']}`
+        WHERE publish_date >= %s
+          AND publish_date < %s
         ORDER BY publish_date DESC
     """
-    params = [args.hours // 24]
     connection = original.connect_ai_news_mysql(mysql_cfg)
     try:
         connection.ping(reconnect=True)
         if not has_metadata_column(connection, mysql_cfg["table"]):
             raise RuntimeError("数据库尚未补充日报标签，请先运行 backfill_news_tags.py --execute")
-        query = query.replace("SELECT ", f"SELECT {METADATA_COLUMN}, ", 1)
+        args.daily_window = daily_snapshot.capture_window(connection, args.hours)
+        params = [args.daily_window["window_start"], args.daily_window["window_end"]]
         with connection.cursor(original.pymysql.cursors.DictCursor) as cursor:
             cursor.execute(query, tuple(params))
             rows = cursor.fetchall()
     finally:
         connection.close()
     return [{**{label: str(row.get(field) or "") for field, label in fields.items()},
-             METADATA_COLUMN: row.get(METADATA_COLUMN)} for row in rows]
+             METADATA_COLUMN: row.get(METADATA_COLUMN), "news_id": row.get("id")} for row in rows]
 
 
 def report_title(args, language: str = "zh") -> str:
@@ -286,7 +287,7 @@ def render_news_item(index, row, language):
         f"<b>{'Source' if english else '来源'}：</b>{source_link}"
         f"<span style='padding:0 10px;color:#a2afbd'>｜</span>{'Published' if english else '发布日期'}：{html.escape(str(row.get('发布日期') or '—'))}</div>"
         + (f"<div style='margin-bottom:12px'>{tag_html}</div>" if tag_html else "")
-        + summary_html + "</td></tr></table>"
+        + summary_html + daily_snapshot.link_html(row.get("daily_item_url", ""), language, item=True) + "</td></tr></table>"
     )
 
 
@@ -304,7 +305,7 @@ def build_report_html(rows, args, language="zh"):
     english = language == "en"
     groups = group_rows_by_region(rows)
     labels = REGION_LABELS[language]
-    generated = now_china()
+    generated = datetime.fromisoformat(args.daily_generated_at).astimezone(CHINA_TZ) if getattr(args, "daily_generated_at", None) else now_china()
     title = report_title(args, language)
     source_counts = Counter(original._extract_source_label(str(row.get("网站") or ""), str(row.get("链接") or "")) for row in rows)
     demo = bool(getattr(args, "demo", False))
@@ -363,6 +364,7 @@ def build_report_html(rows, args, language="zh"):
         + "<tr><td class='toc-cell' style='padding:28px 42px 0'>"
         f"<div style='margin-bottom:8px;color:#173b67;font-size:16px;font-weight:700'>{'Contents' if english else '目录'}</div>"
         f"<table role='presentation' width='100%' cellspacing='0' cellpadding='0'>{toc}</table></td></tr>"
+        + ("<tr><td class='section-padding' style='padding:12px 42px'>" + daily_snapshot.link_html(getattr(args, "daily_report_url", ""), language) + "</td></tr>" if getattr(args, "daily_report_url", "") else "")
         + chapters
         + f"<tr><td class='section-padding' style='padding:30px 42px 0'><div style='padding:15px;background:#f7f9fb;color:#59697a;font-size:11.5px;line-height:1.85'><b>{'Coverage' if english else '收录口径'}：</b>{note}</div></td></tr>"
         f"<tr><td align='center' style='padding:24px 24px 28px;color:#8292a5;font-size:9px'>FOXIT STRATEGIC INTELLIGENCE · ALL-SOURCE DAILY BRIEF · {generated:%Y-%m-%d}</td></tr>"
@@ -390,6 +392,7 @@ def send_report(rows: List[Dict[str, Any]], args, email_config=None) -> bool:
     recipients_by_language = original.get_recipients_by_language(args)
     success_count = 0
     total_count = 0
+    uncertain_count = 0
     for language, recipients in recipients_by_language.items():
         emails = [recipient["email"] for recipient in recipients if recipient.get("email")]
         if not emails:
@@ -399,7 +402,7 @@ def send_report(rows: List[Dict[str, Any]], args, email_config=None) -> bool:
         message["From"] = config["smtp_user"]
         message["To"] = ", ".join(emails)
         message["Subject"] = report_title(args, language)
-        report_html = build_report_html(rows, args, language)
+        report_html = getattr(args, "daily_email_html", {}).get(language) or build_report_html(rows, args, language)
         message.attach(MIMEText(report_html, "html", "utf-8"))
         attachment = MIMEText(report_html, "html", "utf-8")
         attachment.add_header("Content-Disposition", "attachment", filename=f"all_sources_daily_{now_china():%Y-%m-%d}{'_en' if language == 'en' else ''}.html")
@@ -414,12 +417,15 @@ def send_report(rows: List[Dict[str, Any]], args, email_config=None) -> bool:
             success_count += len(emails) - len(refused)
             print(f"{language.upper()} 全来源日报: {len(emails) - len(refused)}/{len(emails)} 人发送成功")
         except Exception as exc:
+            uncertain_count += len(emails)
             print(f"全来源日报发送失败 ({language}): {exc}")
     print(f"全来源日报发送结果: {success_count}/{total_count} 人成功")
+    args.daily_delivery = {"total": total_count, "accepted": success_count, "uncertain": uncertain_count}
     return total_count > 0 and success_count == total_count
 
 
 def run_email_report(args) -> int:
+    daily_snapshot.reset_publication(args)
     send_requested = bool(getattr(args, "send", False) and not args.dry_run)
     print(f"全来源投资/并购报告: hours={args.hours} limit={args.limit} dry_run={args.dry_run}")
     print("发送模式：按数据库标签筛选后生成HTML并自动发送邮件（不调用AI）" if send_requested else "预览模式：仅生成HTML文件", flush=True)
@@ -448,16 +454,22 @@ def run_email_report(args) -> int:
                 rows = rows[:args.limit]
         language = getattr(args, "language", "zh")
         if not getattr(args, "demo", False):
-            languages = [language]
-            if getattr(args, "send", False) and not args.dry_run:
-                languages.extend(lang for lang, recipients in original.get_recipients_by_language(args).items() if recipients)
-            rows = prepare_report_summaries(rows, languages)
+            rows = prepare_report_summaries(rows, ("zh", "en"))
+        publication = None
+        if send_requested and not getattr(args, "demo", False):
+            rows = [row for items in group_rows_by_region(rows).values() for row in items]
+            rows, publication = daily_snapshot.make_publication(
+                rows, args, "global", {lang: report_title(args, lang) for lang in ("zh", "en")},
+                lambda row: original._extract_source_label(str(row.get("网站") or ""), str(row.get("链接") or "")),
+                lambda row, lang: article_summary(row, lang)[0], report_category_labels, source_region,
+            )
+            args.daily_email_html = {lang: build_report_html(rows, args, lang) for lang in ("zh", "en")}
         filename_prefix = "all_sources_daily" if send_requested else "all_sources_daily_preview"
         output = report_output_path(
             f"{filename_prefix}_{now_china():%Y-%m-%d}{'_en' if language == 'en' else ''}.html",
             getattr(args, "output", None),
         )
-        output.write_text(build_report_html(rows, args, language), encoding="utf-8")
+        output.write_text(getattr(args, "daily_email_html", {}).get(language) or build_report_html(rows, args, language), encoding="utf-8")
         if not getattr(args, "demo", False):
             summary_path = output.with_name(output.stem + "_summary_review.json")
             summary_path.write_text(json.dumps([
@@ -484,7 +496,21 @@ def run_email_report(args) -> int:
         print("邮件配置不完整，请沿用原日报的 SMTP 和收件人配置")
         return 1
     print("开始发送HTML日报，正文和附件均使用完整报告", flush=True)
-    return 0 if send_report(rows, args) else 1
+    if publication is None:  # Explicit layout-test emails are never real publications.
+        return 0 if send_report(rows, args) else 1
+    try:
+        connection = original.connect_ai_news_mysql(original.resolve_mysql_config(args))
+        try:
+            daily_snapshot.save_publication(connection, publication, args.daily_email_html)
+            print(f"日报期次已保存: {publication['id']}")
+            success = send_report(rows, args)
+            daily_snapshot.record_delivery(connection, publication["id"], args.daily_delivery)
+        finally:
+            connection.close()
+        return 0 if success else 1
+    except Exception as exc:
+        print(f"日报保存或发送状态记录失败: {exc}。如已尝试SMTP发送，请核对状态，勿直接重复发送。")
+        return 1
 
 
 if __name__ == "__main__":
