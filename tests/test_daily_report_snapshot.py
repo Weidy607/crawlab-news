@@ -1,5 +1,6 @@
 import contextlib
 import hashlib
+import html
 import io
 import json
 import sqlite3
@@ -112,8 +113,20 @@ class DailyPublicationTests(unittest.TestCase):
                 for language, call in zip(("zh", "en"), messages):
                     body = call.args[0].get_payload()[0].get_payload(decode=True).decode("utf-8")
                     self.assertEqual(payload["emailHtml"][language], body)
-                    self.assertIn(report_id, body)
-                    self.assertIn("item=item-0001", body)
+                    if kind == "original":
+                        self.assertNotIn(report_id, body)
+                        self.assertNotIn("item=item-0001", body)
+                        self.assertIn("## 核心洞察" if language == "zh" else "## Key Insights",
+                                      original.build_mna_digest_list_markdown(self.rows, "日报", language))
+                        period = "Daily Report" if language == "en" else "日报"
+                        title = original.report_title(period, language)
+                        self.assertEqual(title, payload["title"][language])
+                        self.assertIn(title, html.unescape(body))
+                        self.assertTrue(str(call.args[0]["Subject"]).startswith(title + " - "))
+                        self.assertIn(payload["intro"][language], html.unescape(body))
+                    else:
+                        self.assertIn(report_id, body)
+                        self.assertIn("item=item-0001", body)
                 self.assertNotIn("daily_item_url", self.rows[0])  # No mutation of fetched rows.
         self.assertNotEqual(self.stored()[0][0], self.stored()[1][0])
 
@@ -125,6 +138,20 @@ class DailyPublicationTests(unittest.TestCase):
         self.assertEqual(before, self.stored()[0])
         self.assertNotEqual(before[0], self.stored()[1][0])
 
+    def test_automatic_delivery_marker_survives_prepared_to_sent_without_changing_email(self):
+        self.args._automatic_recovery = True
+        def accepted(message):
+            _, _, _, status, delivery = self.stored()[0]
+            self.assertEqual("prepared", status)
+            self.assertTrue(json.loads(delivery)["automaticRecovery"])
+            return {}
+        self.smtp.return_value.__enter__.return_value.send_message.side_effect = accepted
+        self.assertEqual(0, self.run_report("original"))
+        _, _, raw, status, delivery = self.stored()[0]
+        self.assertEqual("sent", status)
+        self.assertTrue(json.loads(delivery)["automaticRecovery"])
+        self.assertNotIn("automaticRecovery", raw)
+
     def test_both_reports_reject_untranslated_titles_before_storage_or_smtp(self):
         for kind in ("original", "global"):
             for language, bad_title in (("中文", "English source title"), ("中文", ""),
@@ -135,6 +162,19 @@ class DailyPublicationTests(unittest.TestCase):
                         self.assertEqual(1, self.run_report(kind))
                     self.assertEqual([], self.stored())
                     self.smtp.assert_not_called()
+
+    def test_both_reports_block_missing_or_wrong_language_summaries_before_storage_or_smtp(self):
+        for kind in ("original", "global"):
+            for publish_only in (False, True):
+                self.args.publish_only = publish_only
+                for language, bad_summary in (("中文", "English source summary."),
+                                              ("英文", "这是尚未翻译的中文摘要。"),
+                                              ("英文", ""), ("中文", "")):
+                    with self.subTest(kind=kind, publish_only=publish_only, language=language, value=bad_summary):
+                        with patch.dict(self.rows[0], {f"AI摘要({language})": bad_summary}):
+                            self.assertEqual(1, self.run_report(kind))
+                        self.assertEqual([], self.stored())
+                        self.smtp.assert_not_called()
 
     def test_entity_decoding_is_shared_by_snapshot_and_email(self):
         self.rows[0]["标题(英文)"] = "OpenAI&#8217;s revenue"
@@ -183,8 +223,10 @@ class DailyPublicationTests(unittest.TestCase):
         self.assertFalse(json.loads(delivery)["attempted"])
         self.assertEqual(hashlib.sha256(raw.encode()).hexdigest(), digest)
         self.assertEqual(41, payload["items"][0]["newsId"])
-        self.assertIn(report_id, payload["emailHtml"]["zh"])
-        self.assertIn(report_id, payload["emailHtml"]["en"])
+        self.assertNotIn(report_id, payload["emailHtml"]["zh"])
+        self.assertNotIn(report_id, payload["emailHtml"]["en"])
+        self.assertIn("核心洞察", payload["emailHtml"]["zh"])
+        self.assertIn("AI并购新闻摘要", payload["emailHtml"]["zh"])
 
     def test_original_publish_only_rejects_dry_run_before_fetch(self):
         self.args.publish_only = True

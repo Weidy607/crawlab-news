@@ -42,6 +42,26 @@ class NewsTaggingTests(unittest.TestCase):
         self.assertEqual("database_tags", reviews[0]["selection"])
         call.assert_called_once()
 
+    def test_invalid_tag_enum_is_returned_to_model_for_one_bounded_correction(self):
+        row = self.row()
+        provider = MagicMock(side_effect=[
+            json.dumps({"items": [self.decision(tags=["Invented Tag"])]}),
+            json.dumps({"items": [self.decision(tags=["Enterprise Software", "Funding"])]}),
+        ])
+        tags, metadata = tagging.classify_news_for_storage(row, provider)
+        self.assertEqual("ok", metadata["status"])
+        self.assertEqual(2, provider.call_count)
+        self.assertNotIn("Invented Tag", tags)
+        self.assertIn("tags须为非空数组", provider.call_args.args[0][0]["content"])
+
+    def test_repeated_invalid_tag_enum_remains_pending_without_fabricated_tags(self):
+        provider = MagicMock(return_value=json.dumps({"items": [self.decision(tags=["Invented Tag"])]}))
+        tags, metadata = tagging.classify_news_for_storage(self.row(), provider)
+        self.assertEqual("pending", metadata["status"])
+        self.assertEqual(2, provider.call_count)
+        self.assertIn(tagging.PENDING_TAG, tags)
+        self.assertNotIn("Invented Tag", tags)
+
     def test_ingestion_sees_entire_article_including_tail(self):
         row = self.row()
         row["完整内容"] = "文章背景。" * 4000 + row["完整内容"]
@@ -208,7 +228,8 @@ class NewsTaggingTests(unittest.TestCase):
         self.assertNotIn("SET ai_summary", sql)
 
     def test_entire_send_path_uses_only_stored_tags_and_summaries(self):
-        row, _, _ = self.classify({**self.row(), "标题(中文)": "Acme软件公司完成融资"})
+        row, _, _ = self.classify({**self.row(), "标题(中文)": "Acme软件公司完成融资",
+                                   "AI摘要(英文)": "Acme sells enterprise software and raised $5 million."})
         output_dir = Path(__file__).resolve().parents[1] / "output"
         output_dir.mkdir(exist_ok=True)
         with tempfile.TemporaryDirectory(dir=output_dir) as directory:

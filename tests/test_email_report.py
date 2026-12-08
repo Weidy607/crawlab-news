@@ -13,6 +13,43 @@ from daily_report_fixtures import WINDOW
 
 
 class SummaryFormattingTests(unittest.TestCase):
+    def test_shutdown_valuation_does_not_imply_investment_enthusiasm(self):
+        rows = [{
+            "网站": "TechCrunch", "链接": "https://techcrunch.com/shutdown",
+            "标题(中文)": "Anything融资估值一亿美元后关闭产品", "标题(英文)": "Anything shuts down after $100M valuation",
+            "AI摘要(中文)": "关闭产品，原投资者曾参投。", "AI摘要(英文)": "Product shuts down after earlier funding.",
+            "标签": "Funding, M&A",
+            "email_report_metadata": {"status": "ok", "decision": {
+                "news_category": "AI_NEWS", "sector": "AI_APPLICATION", "topic": "INDUSTRY_INSIGHT"}},
+        }]
+        before = json.dumps(rows, ensure_ascii=False)
+        zh = report.generate_core_insight(rows, "日报")
+        en = report.generate_core_insight(rows, "Daily Report", "en")
+        self.assertIn("AI动态 1 篇", zh)
+        self.assertIn("AI News: 1", en)
+        self.assertIn("TechCrunch", zh)
+        self.assertIn("不是融资或并购事件数", zh)
+        self.assertNotIn("投资热度", zh)
+        self.assertNotIn("积极态度", zh)
+        self.assertNotIn("Anything", zh + en)
+        self.assertNotIn("enthusiasm", en)
+        self.assertNotIn("Funding:", en)
+        self.assertEqual(before, json.dumps(rows, ensure_ascii=False))
+
+    def test_overview_counts_articles_once_and_missing_metadata_is_unclassified(self):
+        rows = [
+            {"网站": "TechCrunch", "AI摘要(英文)": "Company A raised funds. Company B raised funds.",
+             "email_report_metadata": json.dumps({"status": "ok", "decision": {
+                 "news_category": "FUNDING", "sector": "AI", "topic": "CAPITAL"}})},
+            {"网站": "TechCrunch", "标签": "M&A"},
+        ]
+        text = report.generate_core_insight(rows, "Daily Report", "en")
+        self.assertIn("2 articles from TechCrunch", text)
+        self.assertIn("Funding: 1", text)
+        self.assertIn("Classification pending: 1", text)
+        self.assertNotIn("Investment & M&A:", text)
+        self.assertEqual("No matching articles in this edition.", report.generate_core_insight([], "Daily Report", "en"))
+
     def test_funding_roundup_keeps_each_company_in_one_bullet(self):
         companies = [
             "Qisuan Guangqi完成超5亿元人民币天使阶段融资，累计融资接近10亿元。公司开发用于AI工作负载的光子计算芯片，资金将用于芯片研发、电子系统集成及AI部署软件。",
@@ -180,10 +217,10 @@ class EmptyEmailReportTests(unittest.TestCase):
             english = report.build_mna_digest_list_markdown([], "Daily", "en")
         insights.assert_not_called()
         self.assertIn("AI领域并购资讯监控日报", chinese)
-        self.assertIn("共0条", chinese)
+        self.assertIn("共0条AI/投资/并购相关新闻", chinese)
         self.assertIn("本期暂无符合条件", chinese)
         self.assertIn("AI M&A Intelligence Monitor Daily", english)
-        self.assertIn("0 AI/Investment/M&A", english)
+        self.assertIn("0 AI/Investment/M&A related news items", english)
         self.assertIn("No matching", english)
 
 

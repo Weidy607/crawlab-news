@@ -1,6 +1,6 @@
 import os
 
-from runtime_config import load_local_environment
+from runtime_config import load_local_environment, news_ai_settings
 
 load_local_environment()
 import re
@@ -37,13 +37,14 @@ TAG_LIST = list(GENERAL_TAGS)
 
 def _uses_max_completion_tokens(model_name: str) -> bool:
     model_name = (model_name or "").strip().lower()
-    return model_name.startswith(("gpt-5", "o1", "o3", "o4"))
+    return model_name.startswith(("gpt-5", "gpt-6", "o1", "o3", "o4"))
 
 
 def azure_summary_enabled() -> bool:
+    settings = news_ai_settings()
     return bool(
-        (os.getenv("AZURE_OPENAI_ENDPOINT") and os.getenv("AZURE_OPENAI_API_KEY"))
-        or (os.getenv("OPENAI_API_KEY") and os.getenv("OPENAI_BASE_URL"))
+        (settings.get("AZURE_OPENAI_ENDPOINT") and settings.get("AZURE_OPENAI_API_KEY"))
+        or (settings.get("OPENAI_API_KEY") and settings.get("OPENAI_BASE_URL"))
     )
 
 
@@ -438,21 +439,23 @@ def translate_text_azure(text: str, target_lang: str = "zh", use_cache: bool = T
 
 
 def _call_azure_openai(messages: List[Dict[str, str]], max_tokens: int = 320, temperature: float = 0.2) -> str:
-    proxy_api_key = os.getenv("OPENAI_API_KEY", OPENAI_API_KEY)
-    proxy_base_url = os.getenv("OPENAI_BASE_URL", OPENAI_BASE_URL)
-    proxy_model = os.getenv("OPENAI_MODEL", OPENAI_MODEL)
+    settings = news_ai_settings()
+    proxy_api_key = settings.get("OPENAI_API_KEY", OPENAI_API_KEY)
+    proxy_base_url = settings.get("OPENAI_BASE_URL", OPENAI_BASE_URL)
+    proxy_model = settings.get("OPENAI_MODEL", OPENAI_MODEL)
+    proxy_failure = None
 
     print(f"[azure_ai] _call_azure_openai: key={'SET' if proxy_api_key else 'EMPTY'} url={proxy_base_url!r} model={proxy_model!r} OpenAI={'available' if OpenAI is not None else 'NOT_INSTALLED'}")
     if proxy_api_key and proxy_base_url and OpenAI is not None:
         try:
-            client = OpenAI(api_key=proxy_api_key.strip(), base_url=proxy_base_url.strip())
+            client = OpenAI(api_key=proxy_api_key.strip(), base_url=proxy_base_url.strip(), timeout=120, max_retries=1)
             token_param_name = "max_completion_tokens" if _uses_max_completion_tokens(proxy_model) else "max_tokens"
             request_kwargs = {
                 "model": proxy_model.strip(),
                 "messages": messages,
                 token_param_name: max_tokens,
             }
-            # GPT-5 and o-series models use the model's default sampling settings.
+            # GPT-5/6 and o-series models use the default sampling settings.
             if not _uses_max_completion_tokens(proxy_model):
                 request_kwargs["temperature"] = temperature
             response = client.chat.completions.create(
@@ -462,16 +465,20 @@ def _call_azure_openai(messages: List[Dict[str, str]], max_tokens: int = 320, te
             print(f"[azure_ai] _call_azure_openai: chat.completions OK, got {len(content)} chars")
             return content
         except Exception as _e:
-            print(f"[azure_ai] _call_azure_openai failed (model={proxy_model!r}, base_url={proxy_base_url!r}): {type(_e).__name__}: {_e}")
+            status = getattr(_e, "status_code", None)
+            proxy_failure = RuntimeError(f"新闻 AI 请求失败: {type(_e).__name__}" + (f" HTTP {status}" if status else ""))
+            print(f"[azure_ai] {proxy_failure}")
 
-    endpoint = os.getenv("AZURE_OPENAI_ENDPOINT", AZURE_OPENAI_ENDPOINT)
-    api_key = os.getenv("AZURE_OPENAI_API_KEY", AZURE_OPENAI_API_KEY)
-    deployment = os.getenv("AZURE_OPENAI_DEPLOYMENT", AZURE_OPENAI_DEPLOYMENT)
-    api_version = os.getenv("AZURE_OPENAI_API_VERSION", AZURE_OPENAI_API_VERSION)
+    endpoint = settings.get("AZURE_OPENAI_ENDPOINT", AZURE_OPENAI_ENDPOINT)
+    api_key = settings.get("AZURE_OPENAI_API_KEY", AZURE_OPENAI_API_KEY)
+    deployment = settings.get("AZURE_OPENAI_DEPLOYMENT", AZURE_OPENAI_DEPLOYMENT)
+    api_version = settings.get("AZURE_OPENAI_API_VERSION", AZURE_OPENAI_API_VERSION)
     if not endpoint or not api_key:
+        if proxy_failure:
+            raise proxy_failure from None
         return ""
 
-    url = f"{endpoint}/openai/deployments/{deployment}/chat/completions"
+    url = f"{endpoint.rstrip('/')}/openai/deployments/{deployment}/chat/completions"
     headers = {
         "Content-Type": "application/json",
         "Accept": "application/json",
@@ -495,7 +502,7 @@ def _call_azure_openai(messages: List[Dict[str, str]], max_tokens: int = 320, te
             response = session.post(url, params=params, headers=headers, json=payload, timeout=timeout)
             if response.status_code >= 400:
                 if response.status_code not in (429, 500, 502, 503, 504):
-                    return ""
+                    raise RuntimeError(f"新闻 AI 请求失败: HTTP {response.status_code}，请检查连接权限及配置")
                 time.sleep(0.8 * attempt)
                 continue
 
@@ -503,7 +510,7 @@ def _call_azure_openai(messages: List[Dict[str, str]], max_tokens: int = 320, te
             return (data.get("choices", [{}])[0].get("message", {}).get("content") or "").strip()
         except requests.exceptions.RequestException:
             time.sleep(0.8 * attempt)
-    return ""
+    raise RuntimeError("新闻 AI 请求重试后仍失败，请检查服务状态、额度及网络")
 
 
 def _simple_translate_to_chinese(text: str) -> str:

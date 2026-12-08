@@ -11,7 +11,7 @@ import os
 from datetime import datetime, timezone
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 from uuid import uuid4
-from news_titles import publication_titles
+from news_titles import publication_titles, title_is_usable
 
 
 TABLE = "news_daily_report_runs"
@@ -94,6 +94,11 @@ def make_publication(rows, args, report_type, titles, source_label, summary_poin
         raw = row.get("email_report_metadata") or {}
         metadata = json.loads(raw) if isinstance(raw, str) else raw
         decision = metadata.get("decision") or {}
+        summaries = {lang: list(summary_points(row, lang)) for lang in ("zh", "en")}
+        for language, points in summaries.items():
+            if not title_is_usable("\n".join(points), language):
+                identity = row.get("news_id") or row.get("链接") or "unknown"
+                raise ValueError(f"新闻 {identity} 的 {language} 摘要缺失或语言不符，请先补齐摘要翻译")
         items.append({
             "key": key, "newsId": row.get("news_id"),
             "title": item_titles,
@@ -102,7 +107,7 @@ def make_publication(rows, args, report_type, titles, source_label, summary_poin
             "category": decision.get("news_category") or "UNCLASSIFIED",
             "sector": decision.get("sector") or "UNCLASSIFIED",
             "labels": {lang: category_labels(row, lang) for lang in ("zh", "en")},
-            "summary": {lang: list(summary_points(row, lang)) for lang in ("zh", "en")},
+            "summary": summaries,
         })
     generated = datetime.now(timezone.utc).isoformat()
     payload = {"schemaVersion": SCHEMA_VERSION, "id": report_id, "reportType": report_type,
@@ -119,7 +124,7 @@ def make_publication(rows, args, report_type, titles, source_label, summary_poin
     return prepared, payload
 
 
-def save_publication(connection, payload, email_html, *, initial_status="prepared"):
+def save_publication(connection, payload, email_html, *, initial_status="prepared", automatic_recovery=False):
     """One insert; publications are never overwritten, even on the same day."""
     if initial_status not in {"prepared", "not_sent"}:
         raise ValueError("新日报只能标记为待发送或仅看板发布")
@@ -134,7 +139,8 @@ def save_publication(connection, payload, email_html, *, initial_status="prepare
                 VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s)""",
                 (payload["id"], payload["reportType"], payload["reportDate"],
                  payload["generatedAt"], len(payload["items"]), digest, serialized,
-                 initial_status, json.dumps({"attempted": False}) if initial_status == "not_sent" else "{}"))
+                 initial_status, json.dumps({"attempted": False}) if initial_status == "not_sent"
+                 else json.dumps({"automaticRecovery": True}) if automatic_recovery else "{}"))
         connection.commit()
     except Exception:
         connection.rollback()
@@ -142,12 +148,14 @@ def save_publication(connection, payload, email_html, *, initial_status="prepare
     return digest
 
 
-def record_delivery(connection, report_id, result):
+def record_delivery(connection, report_id, result, *, automatic_recovery=False):
     total, accepted, uncertain = (result.get(key, 0) for key in ("total", "accepted", "uncertain"))
     status = "uncertain" if uncertain else "sent" if total and accepted == total else "partial" if accepted else "failed"
     # Only aggregates are persisted. Recipient addresses are intentionally omitted.
     delivery = {"total": total, "accepted": accepted, "uncertain": uncertain,
                 "updatedAt": datetime.now(timezone.utc).isoformat()}
+    if automatic_recovery:
+        delivery["automaticRecovery"] = True
     try:
         with connection.cursor() as cursor:
             cursor.execute(f"UPDATE {TABLE} SET delivery_status=%s, delivery_json=%s WHERE id=%s",

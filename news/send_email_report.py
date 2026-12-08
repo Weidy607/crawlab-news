@@ -9,6 +9,7 @@ import re
 import socket
 import smtplib
 import sys
+from collections import Counter
 from datetime import datetime
 from email.mime.multipart import MIMEMultipart
 from email.mime.text import MIMEText
@@ -329,79 +330,32 @@ def build_period_name_en(hours: int, subject_suffix: str) -> str:
 
 
 def generate_core_insight(rows: List[Dict[str, Any]], period_name: str, language: str = "zh") -> str:
+    """Describe the selected articles without inferring market trends or events."""
     if not rows:
         if language == "en":
-            return f"No significant AI M&A news for this {period_name.lower()}."
-        return f"本{period_name}暂无重要AI并购资讯。"
-
-    all_content = []
-    for row in rows:
-        if language == "en":
-            content = " ".join(
-                [
-                    str(row.get("标题(英文)", "")),
-                    str(row.get("AI摘要(英文)", "")),
-                    str(row.get("内容摘要(英文)", "")),
-                    str(row.get("标签", "")),
-                ]
-            )
-        else:
-            content = " ".join(
-                [
-                    str(row.get("标题(中文)", "")),
-                    str(row.get("AI摘要(中文)", "")),
-                    str(row.get("内容摘要(中文)", "")),
-                    str(row.get("标签", "")),
-                ]
-            )
-        all_content.append(content)
-
-    combined_text = " ".join(all_content)
-    ai_count = sum(1 for row in rows if "AI领域" in str(row.get("标签", "")))
-    mna_count = sum(1 for row in rows if "投融资" in str(row.get("标签", "")))
-
+            return "No matching articles in this edition."
+        return "本期暂无符合条件的文章。"
+    sources = list(dict.fromkeys(
+        _extract_source_label(str(row.get("网站") or ""), str(row.get("链接") or "")) for row in rows))
+    counts = Counter(report_category_labels(row, language)[0] for row in rows)
     if language == "en":
-        trend_text = (
-            f"This {period_name.lower()} identified {len(rows)} AI M&A related news items, "
-            if len(rows) >= 3
-            else f"AI M&A activity remains relatively stable this {period_name.lower()}, "
+        source_text = ", ".join(sources) if len(sources) <= 3 else f"{len(sources)} sources"
+        category_text = "; ".join(f"{label}: {count}" for label, count in counts.items())
+        return (
+            f"This edition includes {len(rows)} articles from {source_text}. "
+            f"By article category: {category_text}. "
+            "Counts refer to articles, not individual funding or M&A events; events within roundups are not counted separately."
         )
-        if mna_count > ai_count:
-            trend_text += "mainly focused on investment and acquisition dynamics."
-        elif ai_count > mna_count:
-            trend_text += "with AI technology development and innovation as the key focus."
-        else:
-            trend_text += "balancing AI technology development and investment activities."
-
-        first_title = rows[0].get("标题(英文)") or rows[0].get("标题(中文)") or "the latest coverage"
-        if any(token in combined_text.lower() for token in ["funding", "investment", "valuation"]):
-            trend_text += f" News such as \"{first_title}\" indicates that investment enthusiasm in the AI sector continues, with capital markets maintaining a positive attitude towards AI technology commercialization."
-        elif any(token in combined_text.lower() for token in ["acquisition", "merger"]):
-            trend_text += f" Reports like \"{first_title}\" show that major tech companies are accelerating AI capability building through M&A, with clear industry consolidation trends."
-        else:
-            trend_text += f" News represented by \"{first_title}\" reflects the continued penetration and application expansion of AI technology across industries."
-        return trend_text
-
-    trend_text = (
-        f"本{period_name}共筛选出 {len(rows)} 条AI并购相关资讯，"
-        if len(rows) >= 3
-        else f"本{period_name}AI并购领域资讯相对平稳，"
+    source_text = "、".join(sources) if len(sources) <= 3 else f"{len(sources)} 个来源"
+    category_text = "、".join(f"{label} {count} 篇" for label, count in counts.items())
+    return (
+        f"本期收录 {len(rows)} 篇文章，来自 {source_text}；按文章主类：{category_text}。"
+        "以上为文章数，不是融资或并购事件数；综合报道内的事件不单独计数。"
     )
-    if mna_count > ai_count:
-        trend_text += "主要集中在投融资并购动态方面。"
-    elif ai_count > mna_count:
-        trend_text += "AI技术发展和创新成为关注焦点。"
-    else:
-        trend_text += "AI技术发展与投融资活动并重。"
 
-    first_title = rows[0].get("标题(中文)") or rows[0].get("标题(英文)") or "最新资讯"
-    if any(token in combined_text for token in ["融资", "投资", "估值"]):
-        trend_text += f" 从「{first_title}」等资讯可以看出，AI领域的投资热度依然持续，资本市场对AI技术商业化应用保持积极态度。"
-    elif any(token in combined_text for token in ["收购", "并购"]):
-        trend_text += f" 从「{first_title}」等资讯显示，大型科技公司正通过并购方式加速AI能力建设，行业整合趋势明显。"
-    else:
-        trend_text += f" 以「{first_title}」为代表的资讯反映了AI技术在各行业的持续渗透和应用拓展。"
-    return trend_text
+
+def report_title(period_name: str, language: str = "zh") -> str:
+    return f"AI M&A Intelligence Monitor {period_name}" if language == "en" else f"AI领域并购资讯监控{period_name}"
 
 
 def format_summary_as_points(summary: str) -> List[str]:
@@ -595,8 +549,6 @@ def build_mna_digest_list_markdown(rows: List[Dict[str, Any]], period_name: str,
             content.append(" | ".join(info_parts))
             content.append("")
             content.append(f"**Link**: [Read More]({link})")
-            if row.get("daily_item_url"):
-                content.append(f"[View this item]({daily_snapshot.language_url(row['daily_item_url'], 'en')})")
             content.append("")
             if summary:
                 content.append("**Summary:**")
@@ -642,8 +594,6 @@ def build_mna_digest_list_markdown(rows: List[Dict[str, Any]], period_name: str,
         content.append(" | ".join(info_parts))
         content.append("")
         content.append(f"**链接**: [查看原文]({link})")
-        if row.get("daily_item_url"):
-            content.append(f"[在看板中查看本条]({daily_snapshot.language_url(row['daily_item_url'], 'zh')})")
         content.append("")
         if summary:
             content.append("**摘要:**")
@@ -665,7 +615,7 @@ def build_mna_digest_list_markdown(rows: List[Dict[str, Any]], period_name: str,
 def build_email_html(rows: List[Dict[str, Any]], period_name: str, language: str = "zh") -> str:
     today = datetime.now().strftime("%Y-%m-%d")
     if language == "en":
-        header_title = f"AI M&A Intelligence Monitor {period_name}"
+        header_title = report_title(period_name, "en")
         meta_text = f"Generated: {today} | News Count: {len(rows)}"
         section_title = "News Digest"
         source_label = "Source"
@@ -673,7 +623,7 @@ def build_email_html(rows: List[Dict[str, Any]], period_name: str, language: str
         tag_label = "Category"
         footer_text = "This email was generated by the standalone news email report task."
     else:
-        header_title = f"AI领域并购资讯监控{period_name}"
+        header_title = report_title(period_name)
         meta_text = f"生成日期：{today} | 新闻数量：{len(rows)} 条"
         section_title = "新闻列表"
         source_label = "来源"
@@ -748,10 +698,10 @@ def send_digest_email(rows: List[Dict[str, Any]], period_name: str, args: argpar
 
         if lang == "en":
             lang_period_name = build_period_name_en(args.hours, args.subject_suffix)
-            subject = f"AI M&A Intelligence Monitor {lang_period_name} - {today}"
+            subject = f"{report_title(lang_period_name, 'en')} - {today}"
             markdown_content = build_mna_digest_list_markdown(rows, lang_period_name, language="en")
         else:
-            subject = f"AI领域并购资讯监控{period_name} - {today}"
+            subject = f"{report_title(period_name)} - {today}"
             markdown_content = build_mna_digest_list_markdown(rows, period_name, language="zh")
         html_content = markdown_to_html(markdown_content)
         html_content = getattr(args, "daily_email_html", {}).get(lang, html_content)
@@ -860,8 +810,8 @@ def connect_ai_news_mysql(mysql_cfg: Dict[str, Any]):
     )
 
 
-def fetch_invest_mna_news(args: argparse.Namespace) -> List[Dict[str, Any]]:
-    """Use the global daily's stored classification within the original sources."""
+def fetch_report_candidates(args: argparse.Namespace) -> List[Dict[str, Any]]:
+    """Read the original report's complete source/date scope before classification."""
     mysql_cfg = resolve_mysql_config(args)
     daily_website_filter = ""
     query_params: List[Any] = []
@@ -894,13 +844,19 @@ def fetch_invest_mna_news(args: argparse.Namespace) -> List[Dict[str, Any]]:
         connection.ping(reconnect=True)
         if not has_metadata_column(connection, mysql_cfg["table"]):
             raise RuntimeError("数据库尚未补充日报标签，请先运行 backfill_news_tags.py --execute")
-        args.daily_window = daily_snapshot.capture_window(connection, args.hours)
+        args.daily_window = getattr(args, "_recovery_window", None) or daily_snapshot.capture_window(connection, args.hours)
         query_params = [args.daily_window["window_start"], args.daily_window["window_end"], *query_params]
         with connection.cursor(pymysql.cursors.DictCursor) as cursor:
             cursor.execute(query, query_params)
             results = cursor.fetchall()
     finally:
         connection.close()
+    return results
+
+
+def fetch_invest_mna_news(args: argparse.Namespace) -> List[Dict[str, Any]]:
+    """Use the global daily's stored classification within the original sources."""
+    results = fetch_report_candidates(args)
 
     converted_results = [
         {**{label: str(row.get(field) or "") for field, label in FIELD_MAP.items()},
@@ -919,6 +875,7 @@ def fetch_invest_mna_news(args: argparse.Namespace) -> List[Dict[str, Any]]:
 
 def run_email_report(args: argparse.Namespace) -> int:
     daily_snapshot.reset_publication(args)
+    args.daily_send_started = False
     publish_only = bool(getattr(args, "publish_only", False))
     if publish_only and args.dry_run:
         print("❌ 仅看板发布不能与 dry-run 同时使用")
@@ -972,8 +929,8 @@ def run_email_report(args: argparse.Namespace) -> int:
     try:
         invest_mna_news, publication = daily_snapshot.make_publication(
             invest_mna_news, args, "original",
-            {"zh": f"AI领域并购资讯监控{period_name}",
-             "en": f"AI M&A Intelligence Monitor {build_period_name_en(args.hours, args.subject_suffix)}"},
+            {"zh": report_title(period_name),
+             "en": report_title(build_period_name_en(args.hours, args.subject_suffix), "en")},
             lambda row: _extract_source_label(str(row.get("网站") or ""), str(row.get("链接") or "")),
             lambda row, lang: format_summary_as_points(_pick_summary(row, lang)), report_category_labels,
             intro={lang: generate_core_insight(invest_mna_news, period_name if lang == "zh" else build_period_name_en(args.hours, args.subject_suffix), lang)
@@ -981,8 +938,7 @@ def run_email_report(args: argparse.Namespace) -> int:
         )
         args.daily_email_html = {
             lang: markdown_to_html(build_mna_digest_list_markdown(
-                invest_mna_news, period_name if lang == "zh" else build_period_name_en(args.hours, args.subject_suffix), lang)).replace(
-                    "<body>", "<body>" + daily_snapshot.link_html(args.daily_report_url, lang), 1)
+                invest_mna_news, period_name if lang == "zh" else build_period_name_en(args.hours, args.subject_suffix), lang))
             for lang in ("zh", "en")
         }
         connection = connect_ai_news_mysql(resolve_mysql_config(args))
@@ -991,10 +947,13 @@ def run_email_report(args: argparse.Namespace) -> int:
                 daily_snapshot.save_publication(connection, publication, args.daily_email_html, initial_status="not_sent")
                 print(f"看板日报已保存，未发送邮件: {publication['id']}")
                 return 0
-            daily_snapshot.save_publication(connection, publication, args.daily_email_html)
+            delivery_context = {"automatic_recovery": True} if getattr(args, "_automatic_recovery", False) else {}
+            daily_snapshot.save_publication(connection, publication, args.daily_email_html, **delivery_context)
             print(f"日报期次已保存: {publication['id']}")
+            # Recovery must never replay recipients after entering the send path.
+            args.daily_send_started = True
             success = send_digest_email(invest_mna_news, period_name, args)
-            daily_snapshot.record_delivery(connection, publication["id"], args.daily_delivery)
+            daily_snapshot.record_delivery(connection, publication["id"], args.daily_delivery, **delivery_context)
         finally:
             connection.close()
     except Exception as exc:

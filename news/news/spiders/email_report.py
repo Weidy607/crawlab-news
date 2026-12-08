@@ -14,6 +14,15 @@ class EmailReportSpider(BaseSpider):
         "ITEM_PIPELINES": {},
     }
 
+    @classmethod
+    def from_crawler(cls, crawler, *args, **kwargs):
+        spider = super().from_crawler(crawler, *args, **kwargs)
+        # Scrapy swallows exceptions raised by start_requests() and may exit 0.
+        # A bootstrap failure makes `scrapy crawl` exit nonzero for Crawlab.
+        spider._run_email_report()
+        spider._report_executed = True
+        return spider
+
     def _run_email_report(self):
         overrides = {
             "hours": int(self.hours) if getattr(self, "hours", None) else None,
@@ -32,11 +41,21 @@ class EmailReportSpider(BaseSpider):
             "smtp_pass": getattr(self, "smtp_pass", None),
             "email_to": getattr(self, "email_to", None),
         }
-        exit_code = run_email_report(build_runtime_args(**overrides))
+        args = build_runtime_args(**overrides)
+        if _to_bool(getattr(self, "automatic_recovery", None)):
+            from email_report_recovery import run_with_recovery
+            exit_code = run_with_recovery(
+                args, alert_to=str(getattr(self, "alert_to", "") or ""),
+                attempts=int(getattr(self, "recovery_attempts", 3)),
+                retry_delay=int(getattr(self, "recovery_retry_delay", 60)),
+            )
+        else:
+            exit_code = run_email_report(args)
         if exit_code != 0:
             raise RuntimeError(f"email_report failed with exit code {exit_code}")
 
     def start_requests(self):
         """Compatibility entry point for Scrapy versions older than 2.13."""
-        self._run_email_report()
+        if not getattr(self, "_report_executed", False):
+            self._run_email_report()
         return []

@@ -31,10 +31,31 @@ python -m scrapy crawl bvp
 
 线上 Crawlab 任务通过环境变量设置 `MYSQL_*`、`OPENAI_*`（或 `AZURE_OPENAI_*`）；需要邮件时配置 `SMTP_*`，需要代理时配置 `KUAIDAILI_PROXY_URL` 等。更新工具不会上传本地配置，首次部署此版本前应在任务或节点环境中配置所需凭据。GitHub 代码发布不修改现有线上任务。
 
+新闻模块可单独配置 `NEWS_OPENAI_BASE_URL`、`NEWS_OPENAI_API_KEY`、`NEWS_OPENAI_MODEL`，三项须同时配置。
+也可配置 `NEWS_AZURE_OPENAI_ENDPOINT`、`NEWS_AZURE_OPENAI_API_KEY`、`NEWS_AZURE_OPENAI_DEPLOYMENT`、
+`NEWS_AZURE_OPENAI_API_VERSION`，四项须同时配置。新闻专用 OpenAI 连接优先于新闻专用 Azure 连接；
+启用后仅新闻 AI 请求使用所选连接，不再尝试共享连接，也不修改其他业务的环境变量。均未配置时沿用原连接。
+修改共享 `OPENAI_*` 不会覆盖已配置的 `NEWS_OPENAI_*`；切换新闻连接时须同步修改三项新闻专用字段。
+GPT-5、GPT-6 和 o 系列自动使用 `max_completion_tokens`，并省略不兼容的采样参数；旧模型保留原调用参数。
+接口鉴权、权限或网络失败会记录明确错误，不能将空结果视作有效分类。
+
+`scrapy crawl email_report` 在爬虫启动阶段执行日报；读取、保存或发送失败会让命令以非零状态退出，
+供 Crawlab 标记任务失败，避免 Scrapy 将起始请求中的异常吞掉后仍显示 `finished`。
+排查时仍应核对日志中的 SMTP 接收人数或期次的投递状态；任务结束不等于邮件送达收件箱。
+
+原日报定时可启用 `scrapy crawl email_report -a automatic_recovery=true -a alert_to=维护邮箱`。
+任务先核对同日期投递记录，再只对本日报来源和日期窗口中的待审核/过期分类自动补标；
+最多 3 轮，轮间等待 60 秒，每轮补标最多 25 篇，不跳过失败文章。已有效的分类不调用 AI。
+同日期使用数据库锁防止并发；已有成功投递的自动期次跳过，自动期次待确认、部分投递或失败时停止并告警。
+自动期次在内部投递记录中标记，单独发送的测试邮件不会阻止当天正常定时群发；标记不进入邮件版面。
+只有进入邮件发送前的故障才自动重试，进入发送阶段后不自动重发；最终失败只向 `alert_to`
+发送一封独立的纯文本告警，日报的日常收件人、名称及版式不变。告警发送失败仍让 Crawlab 标记任务失败。
+`-a dry_run=true` 只读核对，既不补标也不发送告警。恢复记录保存在任务 `output/` 下。
+
 ## 两份独立日报
 
 两份真实日报现会在发送前把最终清单、双语摘要、分类及 HTML 保存到新闻库的
-`news_daily_report_runs`，邮件提供“查看本期日报”和单条定位链接。先部署看板服务并执行
+`news_daily_report_runs`。全球投研日报邮件提供“查看本期日报”和单条定位链接；原来源日报保持既有邮件版面，不额外插入看板链接。先部署看板服务并执行
 `quick-spider-admin/server/db/migrations/20261206_news_daily_report_runs.sql`，再给两个日报任务配置
 `NEWS_DASHBOARD_URL=https://news.example.com/dashboard/`（示例，请换成实际公开看板地址），
 并上传包含 `daily_report_snapshot.py` 的项目代码。缺少配置或保存失败会停止真实发送；预览、dry-run 和
@@ -43,6 +64,7 @@ python -m scrapy crawl bvp
 真实日报保存前检查中英文标题，不再把英文原题冒充中文翻译（或反向回退）。标题缺失、语言不符或明显
 只有少量词语被替换时，停止保存和发送并提示补齐翻译；采集入库会重新翻译语言不符的标题。
 标题中的 HTML 字符实体在快照和邮件中统一解码。历史固定期次保持原样，补译后另建新期次。
+保存前也检查实际输出的双语摘要；摘要为空或语言不符时停止发布和发送，避免英文摘要回退到中文后被误认为已翻译。
 
 首次启用需要立即查看真实内容、但不发送邮件时，
 在 `news/` 目录按日报类型执行：`python send_all_sources_email_report.py --publish-only` 保存全球投研日报，
@@ -50,7 +72,11 @@ python -m scrapy crawl bvp
 标记为“仅看板发布 · 未发送邮件”；不读取收件人、不调用 SMTP。不能与 `--send`、`--dry-run`、
 `--demo` 或 `--input-json` 混用。普通预览仍不保存期次；以后真实发送另建新期次，不修改此期。
 
-原日报继续使用 `news/send_email_report.py`（或 `scrapy crawl email_report`），保留原来的来源白名单和邮件主题。
+原日报继续使用 `news/send_email_report.py`（或 `scrapy crawl email_report`），保留原来的来源白名单。
+中英文邮件主题、正文和看板名称保持“AI领域并购资讯监控日报”／“AI M&A Intelligence Monitor Daily Report”。
+原来源日报沿用既有邮件版式与“核心洞察”“AI并购新闻摘要”栏目，不因采集、分类或发送维护改版。
+本期概览只依据已保存分类统计文章和来源，不通过融资、估值等关键词推断市场热度。
+统计单位为文章，综合报道中的融资或并购事件不单独计数；旧期次的名称、总述和快照保持原样。
 
 新增 `news/send_all_sources_email_report.py`，中文邮件主题为“全球投研日报”，不附加日期；指定 `--subject-suffix TEST` 时主题为“全球投研日报 - TEST”。取消来源白名单，按新闻源所属地区先显示“国外新闻”，再显示“国内新闻”，无法识别的来源最后单列“来源地区待确认”。组内按来源排列；中英文收件人沿用原日报配置。这里按来源归类，不判断报道事件的发生地。
 

@@ -74,6 +74,13 @@ def validate_news_category(decision):
     return category
 
 
+def validate_general_tags(tags):
+    if (not isinstance(tags, list) or not tags
+            or any(not isinstance(tag, str) or tag not in GENERAL_TAGS for tag in tags)):
+        raise ValueError("AI未提供有效的完整通用标签；tags须为非空数组且只能使用给定枚举")
+    return tags
+
+
 def matches_report_topic(decision):
     # Existing stored rows remain readable until explicitly reclassified.
     if "news_category" not in decision and "sector" not in decision:
@@ -269,11 +276,12 @@ def filter_industry_news(rows, classify=None, _retry_mixed=True):
                 for item in items:
                     if "news_category" in item or "sector" in item:
                         validate_news_category(item)
+                        validate_general_tags(item.get("tags"))
                 break
             except (ValueError, TypeError, KeyError) as exc:
                 if attempt:
                     raise RuntimeError("行业筛选未返回完整有效的分类结果，本篇分类待审核") from exc
-                messages[0]["content"] += "上次输出的JSON结构或id校验失败；请重新逐项核对，严格只输出一个合法JSON对象，检查括号配对并返回全部id。"
+                messages[0]["content"] += f"上次输出校验失败：{exc}；请重新逐项核对字段、枚举及全部id，只输出一个合法JSON对象。"
         decisions = {item["id"]: item for item in items}
         for index, row in enumerate(batch, offset):
             item = decisions[index]
@@ -347,10 +355,7 @@ def classify_news_for_storage(row, classify=None):
         kept, reviews = filter_industry_news([row], classify)
         decision = reviews[0]
         validate_news_category(decision)
-        tags = decision.get("tags")
-        if (not isinstance(tags, list) or not tags
-                or any(not isinstance(tag, str) or tag not in GENERAL_TAGS for tag in tags)):
-            raise ValueError("AI未提供有效的完整通用标签")
+        tags = validate_general_tags(decision.get("tags"))
         if decision.get("confidence") != "high" or decision.get("industry") == "UNCERTAIN":
             raise ValueError("AI行业归类证据不足，需补标")
         if decision.get("industry") not in IT_INDUSTRIES | {"MIXED", "NON_IT"}:
