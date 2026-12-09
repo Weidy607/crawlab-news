@@ -1,0 +1,11 @@
+--- a/utils.go
++++ b/utils.go
+@@ -107,4 +107 @@
+-			f, err := os.Open(path)
+-			if err != nil {
+-				return err
+-			}
++			name := path
+@@ -120 +117 @@
+-				Name: f.Name(),
++				Name: name,

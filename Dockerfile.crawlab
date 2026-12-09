@@ -1,4 +1,17 @@
+FROM golang:1.22.10 AS server-builder
+WORKDIR /src
+COPY docker/crawlab-server/ /src/
+RUN go mod download github.com/crawlab-team/goseaweedfs@v0.6.0-beta.20211101.1936.0.20220912021203-dfee5f74dd69 && \
+    cp -a /go/pkg/mod/github.com/crawlab-team/goseaweedfs@v0.6.0-beta.20211101.1936.0.20220912021203-dfee5f74dd69 /src/goseaweedfs && \
+    chmod -R u+w /src/goseaweedfs && \
+    patch -d /src/goseaweedfs -p1 < /src/scanner.patch && \
+    go mod edit -replace=github.com/crawlab-team/goseaweedfs=./goseaweedfs && \
+    go mod download && \
+    CGO_ENABLED=0 go test -mod=readonly ./fdregression && \
+    CGO_ENABLED=0 go build -mod=readonly -trimpath -ldflags='-s -w' -o /out/crawlab-server .
+
 FROM crawlabteam/crawlab:0.6.2
+COPY --from=server-builder /out/crawlab-server /usr/local/bin/crawlab-server
 
 # Install spider runtime dependencies into Crawlab node image.
 COPY news/requirements.txt /tmp/news-requirements.txt
